@@ -1394,10 +1394,135 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
+// The MoE experts of a model that does not fit the GPUs. llama.cpp places whole layers of them on the GPU (what --fit
+// finds) and computes the others on the CPU; Lamina keeps every expert in RAM and gives the free VRAM to the experts the
+// conversation routes to most, which the GPU then computes wherever they are. On an RTX 5070 Ti with Qwen3.6-35B-A3B
+// (Q2_K_XL) and 8 GB for the experts' share: 61 tokens/s with the layers, 141-148 with the cache.
+// Here: a MoE model (a GGUF with experts) whose files are larger than the free VRAM less the room of a context gets its
+// experts in RAM (--cpu-moe) and, once the context is created, a cache of what is left (see common_init_result).
+static bool common_moe_cache_prepare(common_params & params) {
+    if (!params.lamina_defaults || params.moe_cache_size != 0 || params.model.path.empty()) {
+        return false;
+    }
+    // the user's placement stands
+    if (params.arg_is_set("--moe-cache-mib") || params.arg_is_set("-cmoe") || params.arg_is_set("--cpu-moe") ||
+        params.arg_is_set("-ncmoe") || params.arg_is_set("--n-cpu-moe") || params.arg_is_set("-ot") ||
+        params.arg_is_set("--override-tensor") || params.arg_is_set("-ngl") || params.arg_is_set("--gpu-layers") ||
+        params.arg_is_set("--n-gpu-layers") || !params.fit_params || params.n_gpu_layers != -1 ||
+        params.tensor_buft_overrides.size() > 1 && params.tensor_buft_overrides.front().pattern != nullptr) {
+        return false;
+    }
+    if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        return false;
+    }
+
+    // GPUs, and their free memory above what --fit leaves
+    int64_t free_gpu = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        size_t free = 0;
+        size_t total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        const int64_t target = i < params.fit_params_target.size() ? (int64_t) params.fit_params_target[i] : 0;
+        free_gpu += std::max<int64_t>(0, (int64_t) free - target);
+    }
+    if (free_gpu <= 0) {
+        return false;
+    }
+
+    // a MoE model, and the size of its files
+    int64_t n_expert = 0;
+    {
+        struct gguf_init_params gguf_params = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
+        gguf_context_ptr gguf_ctx(gguf_init_from_file(params.model.path.c_str(), gguf_params));
+        if (!gguf_ctx) {
+            return false;
+        }
+        const int64_t arch_id = gguf_find_key(gguf_ctx.get(), "general.architecture");
+        if (arch_id < 0 || gguf_get_kv_type(gguf_ctx.get(), arch_id) != GGUF_TYPE_STRING) {
+            return false;
+        }
+        const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
+        const int64_t id = gguf_find_key(gguf_ctx.get(), (arch + ".expert_count").c_str());
+        if (id >= 0 && gguf_get_kv_type(gguf_ctx.get(), id) == GGUF_TYPE_UINT32) {
+            n_expert = gguf_get_val_u32(gguf_ctx.get(), id);
+        }
+    }
+    if (n_expert <= 1) {
+        return false;
+    }
+
+    int64_t size_model = 0;
+    for (const auto & path : params.model.get_paths()) {
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(path, ec);
+        if (!ec) {
+            size_model += (int64_t) sz;
+        }
+    }
+
+    // the room of a context and its compute buffers: 2 GiB (the model does fit when that is left)
+    constexpr int64_t room_ctx = 2048LL*1024*1024;
+    if (size_model <= 0 || size_model + room_ctx <= free_gpu) {
+        return false;
+    }
+
+    // the experts of every layer in RAM, in front of the end mark of the overrides
+    auto & tbo = params.tensor_buft_overrides;
+    if (tbo.empty()) {
+        tbo.push_back(llm_ffn_exps_cpu_override());
+        tbo.push_back({nullptr, nullptr});
+    } else {
+        size_t i = 0;
+        while (i < tbo.size() && tbo[i].pattern != nullptr) {
+            ++i;
+        }
+        if (i == tbo.size()) {
+            return false; // no end mark: not ours to change
+        }
+        tbo[i] = llm_ffn_exps_cpu_override();
+        if (i + 1 == tbo.size()) {
+            tbo.push_back({nullptr, nullptr});
+        }
+    }
+
+    COM_INF("%s", "MoE model larger than the free VRAM: experts in RAM, the free VRAM is their cache (--no-lamina-defaults for the layers of --fit)\n");
+    return true;
+}
+
+// the VRAM above what --fit leaves, over all GPUs
+static int64_t common_free_vram_above_target(const common_params & params, int64_t extra_reserve) {
+    int64_t free_gpu = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        size_t free = 0;
+        size_t total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        const int64_t target = i < params.fit_params_target.size() ? (int64_t) params.fit_params_target[i] : 0;
+        free_gpu += std::max<int64_t>(0, (int64_t) free - target - extra_reserve);
+    }
+    return free_gpu;
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
+    // a MoE model that does not fit: experts in RAM, the free VRAM is their cache (sized below, once the context exists)
+    const bool moe_cache_auto = !model_only && common_moe_cache_prepare(params);
+    params.moe_cache_auto = moe_cache_auto;
+
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
+
+    constexpr size_t moe_cache_probe = 256ull*1024*1024;
+    if (moe_cache_auto) {
+        cparams.moe_cache_size = moe_cache_probe;
+    }
 
     common_fit_apply(params, mparams, cparams);
 
@@ -1513,6 +1638,36 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     if (lctx == NULL) {
         COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
         return;
+    }
+
+    // the cache: the VRAM that is still free with the context in place, less what a draft context, the pictures and
+    // the compute buffers' growth will take (1.5 GiB where speculative decoding uses a draft context)
+    if (moe_cache_auto) {
+        const bool draft = params.speculative.has_dft() || std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+        const int64_t leftover = common_free_vram_above_target(params, (draft ? 1536LL : 512LL)*1024*1024);
+        if (leftover > 512LL*1024*1024) {
+            llama_context_params cparams_big = cparams;
+            cparams_big.moe_cache_size = moe_cache_probe + (size_t) leftover;
+
+            // the context first, its memory is free for the new one
+            llama_free(lctx);
+            lctx = llama_init_from_model(model, cparams_big);
+            if (lctx != NULL) {
+                params.moe_cache_size = cparams_big.moe_cache_size;
+                COM_INF("MoE cache: %.0f MiB of VRAM\n", (double) cparams_big.moe_cache_size/(1024.0*1024.0));
+            } else {
+                COM_WRN("%s", "the context does not fit with a larger MoE cache, using the smallest\n");
+                lctx = llama_init_from_model(model, cparams);
+                if (lctx == NULL) {
+                    COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
+                    return;
+                }
+                params.moe_cache_size = cparams.moe_cache_size;
+            }
+        } else {
+            params.moe_cache_size = cparams.moe_cache_size;
+        }
     }
 
     pimpl->context.reset(lctx);

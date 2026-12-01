@@ -505,6 +505,7 @@ struct common_params {
     // the inference settings of Lamina that are on by default: bigger prompt batches, an 8-bit KV cache, speculative
     // decoding (the model's MTP block and prompt lookup), a larger prompt cache; --no-lamina-defaults leaves them all out
     bool lamina_defaults = true;
+    bool moe_cache_auto = false;    // a MoE model that does not fit the GPUs: its experts stay in RAM and the free VRAM is their cache (common_moe_cache_prepare)
     bool cache_type_lamina = false; // the KV cache types were set by those defaults: a context that cannot be created with them falls back to f16
 
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
