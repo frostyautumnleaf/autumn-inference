@@ -444,15 +444,9 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        // the matches of prompt lookup are verified with the same snapshots
-        const bool needs_rs_seq_lookup = prompt_lookup.n_match > 0 && std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_PROMPT_LOOKUP;
-        });
-
-        uint32_t n = needs_rs_seq ? (uint32_t) std::max(0, draft.n_max) : 0u;
-        if (needs_rs_seq_lookup) {
-            n = std::max(n, (uint32_t) std::max(0, prompt_lookup.n_max));
-        }
+        // prompt lookup needs no rollback snapshots of its own: its matches are rare and long, a recurrent state is restored
+        // from a checkpoint where one is rejected, whereas the snapshots cost every step of the others (about 4% of a fast MoE model's)
+        const uint32_t n = needs_rs_seq ? (uint32_t) std::max(0, draft.n_max) : 0u;
         return n;
     }
 };
