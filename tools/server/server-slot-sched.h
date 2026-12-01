@@ -4,6 +4,7 @@
 #include "server-task.h"
 
 #include <list>
+#include <string>
 #include <memory>
 #include <vector>
 
@@ -84,6 +85,30 @@ struct server_prompt_cache {
     }
 
     std::list<server_prompt_cache_state> states;
+
+    // Lamina's conversations parked on disk: a state the RAM cannot hold (or evicts) goes to a file of its own in `spill_dir`,
+    // and comes back to the RAM when a request continues it. only text prompts are parked
+    struct spilled_state {
+        llama_tokens tokens;
+        std::vector<common_adapter_lora_info> lora;
+        std::string  path;
+        size_t       size = 0; // the file's
+    };
+    std::list<spilled_state> spilled;
+    std::string spill_dir;
+    size_t      spill_limit = 0; // in bytes, 0 = no limit
+
+    // an empty dir turns it off; files of an earlier run are removed
+    void set_spill(const std::string & dir, size_t limit_bytes);
+
+    // the RAM state at the front goes to disk (when it is on), then leaves the RAM
+    void evict_front();
+
+    // the spilled state that is a better starting point than the slot's prompt and the cached ones, spilled.end() if none
+    std::list<spilled_state>::const_iterator find_spilled(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
+
+    // read a spilled state back into the RAM states
+    bool reload_spilled(std::list<spilled_state>::const_iterator it);
 
     // in bytes, 0 = no limit
     size_t limit_size = 0;

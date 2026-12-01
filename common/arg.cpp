@@ -4338,6 +4338,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_LOOKUP_MAX"));
     add_opt(common_arg(
+        {"--cache-disk-dir"}, "DIR",
+        "park the conversations the prompt cache evicts from RAM in files under DIR (Lamina's --conversation-spill-dir); a request that continues one reads it back (default: off)",
+        [](common_params & params, const std::string & value) {
+            params.cache_disk_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_DISK_DIR"));
+    add_opt(common_arg(
+        {"--cache-disk-mib"}, "N",
+        "size of the parked conversations' files at most, in MiB (default: 0 = the less of 32 GiB and a quarter of the free disk space)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.cache_disk_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_DISK_MIB"));
+    add_opt(common_arg(
         {"--repeat-stop-tokens"}, "N",
         string_format("a reply that repeats one token N times ends as \"length\" (default: %d, 0 = off)", params.repeat_stop_tokens),
         [](common_params & params, int value) {

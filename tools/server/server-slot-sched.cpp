@@ -5,6 +5,9 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 
 //
 // server_prompt
@@ -126,7 +129,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
                     states.front().size() / (1024.0 * 1024.0));
 
-            states.pop_front();
+            evict_front();
         }
     }
 
@@ -215,10 +218,16 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
     int lcp = 0;
 
-    return find_better(prompt, tokens_new, lora_new, lcp) != states.cend();
+    return find_better(prompt, tokens_new, lora_new, lcp) != states.cend() ||
+           find_spilled(prompt, tokens_new, lora_new) != spilled.cend();
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+    // a parked conversation that continues better than anything in the RAM comes back first
+    if (const auto it_spilled = find_spilled(prompt, tokens_new, lora_new); it_spilled != spilled.cend()) {
+        reload_spilled(it_spilled);
+    }
+
     int lcp_best = 0;
 
     const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
@@ -279,7 +288,7 @@ void server_prompt_cache::update() {
         while (!states.empty() && size() > limit_size) {
             SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
 
-            states.pop_front();
+            evict_front();
         }
     }
 
@@ -294,7 +303,7 @@ void server_prompt_cache::update() {
             SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
                     limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
 
-            states.pop_front();
+            evict_front();
         }
     }
 
@@ -305,6 +314,258 @@ void server_prompt_cache::update() {
         SRV_TRC("   - prompt %p: %7d tokens, checkpoints: %2zu, %9.3f MiB\n",
                 (const void *)&state, state.prompt.n_tokens(), state.prompt.checkpoints.size(), state.size() / (1024.0 * 1024.0));
     }
+}
+
+//
+// conversations parked on disk
+//
+
+namespace {
+
+constexpr uint32_t SPILL_MAGIC   = 0x4c4d5350; // "PSML"
+constexpr uint32_t SPILL_VERSION = 1;
+
+template <typename T>
+void spill_put(std::ofstream & f, const T & v) {
+    f.write((const char *) &v, sizeof(T));
+}
+
+void spill_put_bytes(std::ofstream & f, const void * data, size_t n) {
+    const uint64_t n64 = n;
+    f.write((const char *) &n64, sizeof(n64));
+    f.write((const char *) data, n);
+}
+
+template <typename T>
+bool spill_get(std::ifstream & f, T & v) {
+    return (bool) f.read((char *) &v, sizeof(T));
+}
+
+template <typename Vec>
+bool spill_get_bytes(std::ifstream & f, Vec & v, size_t left) {
+    uint64_t n = 0;
+    if (!spill_get(f, n) || n > left) {
+        return false;
+    }
+    v.resize(n);
+    return n == 0 || (bool) f.read((char *) v.data(), n);
+}
+
+} // namespace
+
+void server_prompt_cache::set_spill(const std::string & dir, size_t limit_bytes) {
+    spill_dir   = dir;
+    spill_limit = limit_bytes;
+
+    if (dir.empty()) {
+        return;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+
+    // the files of an earlier run: their prompts are not known
+    for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (entry.path().extension() == ".pspill") {
+            std::filesystem::remove(entry.path(), ec);
+        }
+    }
+
+    SRV_INF("conversations parked on disk: %s, limit %.1f GiB\n", dir.c_str(), limit_bytes / (1024.0*1024.0*1024.0));
+}
+
+void server_prompt_cache::evict_front() {
+    if (states.empty()) {
+        return;
+    }
+
+    const auto & state = states.front();
+
+    // only text prompts: a picture's chunk is not in the file
+    if (!spill_dir.empty() && !state.prompt.tokens.has_mtmd && state.size() > 0) {
+        static uint64_t n_files = 0;
+        const std::string path = spill_dir + "/" + std::to_string(ggml_time_us()) + "-" + std::to_string(n_files++) + ".pspill";
+
+        const int64_t t_start = ggml_time_us();
+
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        bool ok = (bool) f;
+
+        if (ok) {
+            const llama_tokens & tokens = state.prompt.tokens.get_tokens();
+
+            spill_put(f, SPILL_MAGIC);
+            spill_put(f, SPILL_VERSION);
+            spill_put_bytes(f, tokens.data(), tokens.size()*sizeof(llama_token));
+            spill_put_bytes(f, state.data.main.data(), state.data.main.size());
+            spill_put_bytes(f, state.data.drft.data(), state.data.drft.size());
+
+            const uint64_t n_ckpt = state.prompt.checkpoints.size();
+            spill_put(f, n_ckpt);
+            for (const auto & c : state.prompt.checkpoints) {
+                spill_put(f, c->n_tokens);
+                spill_put(f, (int32_t) c->id_task);
+                spill_put(f, (int32_t) c->pos_min);
+                spill_put(f, (int32_t) c->pos_max);
+                spill_put_bytes(f, c->data_tgt.data(), c->data_tgt.size());
+                spill_put_bytes(f, c->data_dft.data(), c->data_dft.size());
+                spill_put_bytes(f, c->data_spec.data(), c->data_spec.size());
+            }
+
+            f.flush();
+            ok = (bool) f;
+        }
+
+        if (ok) {
+            const size_t file_size = (size_t) f.tellp();
+            f.close();
+
+            // the oldest files go first, within the limit
+            while (spill_limit > 0 && !spilled.empty()) {
+                size_t total = file_size;
+                for (const auto & sp : spilled) {
+                    total += sp.size;
+                }
+                if (total <= spill_limit) {
+                    break;
+                }
+                std::error_code ec;
+                std::filesystem::remove(spilled.front().path, ec);
+                spilled.pop_front();
+            }
+
+            if (spill_limit == 0 || file_size <= spill_limit) {
+                spilled.push_back({ state.prompt.tokens.get_tokens(), state.prompt.lora, path, file_size });
+                SRV_INF("parked a conversation of %d tokens on disk (%.1f MiB, %.1f ms)\n", state.prompt.n_tokens(),
+                        file_size / (1024.0*1024.0), (ggml_time_us() - t_start) / 1000.0);
+            } else {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+        } else {
+            f.close();
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            SRV_WRN("%s", "failed to park a conversation on disk\n");
+        }
+    }
+
+    states.pop_front();
+}
+
+std::list<server_prompt_cache::spilled_state>::const_iterator server_prompt_cache::find_spilled(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
+    if (spilled.empty()) {
+        return spilled.cend();
+    }
+
+    const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
+
+    int lcp_best = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+
+    // the RAM states count too: a parked conversation must continue further than all of them
+    for (const auto & st : states) {
+        if (!lora_should_clear_cache(st.prompt.lora, lora_new)) {
+            lcp_best = std::max<int>(lcp_best, st.prompt.tokens.get_common_prefix(tokens_new));
+        }
+    }
+
+    const llama_tokens & tn = tokens_new.get_tokens();
+
+    auto it_best = spilled.cend();
+
+    for (auto it = spilled.cbegin(); it != spilled.cend(); ++it) {
+        if (lora_should_clear_cache(it->lora, lora_new)) {
+            continue;
+        }
+
+        int lcp = 0;
+        const int n = (int) std::min(it->tokens.size(), tn.size());
+        while (lcp < n && it->tokens[lcp] == tn[lcp]) {
+            ++lcp;
+        }
+
+        // like find_better: don't trash large prompts, and a restore must be worth its read
+        if (float(lcp) / it->tokens.size() < 0.25f || lcp < 64) {
+            continue;
+        }
+
+        if (lcp > lcp_best + 32) {
+            lcp_best = lcp;
+            it_best  = it;
+        }
+    }
+
+    return it_best;
+}
+
+bool server_prompt_cache::reload_spilled(std::list<spilled_state>::const_iterator it) {
+    const int64_t t_start = ggml_time_us();
+
+    std::ifstream f(it->path, std::ios::binary);
+    if (!f) {
+        spilled.erase(it);
+        return false;
+    }
+
+    const size_t file_size = it->size;
+
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    server_prompt_cache_state st;
+
+    llama_tokens tokens;
+    bool ok = spill_get(f, magic) && spill_get(f, version) && magic == SPILL_MAGIC && version == SPILL_VERSION;
+
+    std::vector<uint8_t> raw;
+    ok = ok && spill_get_bytes(f, raw, file_size);
+    if (ok) {
+        tokens.resize(raw.size()/sizeof(llama_token));
+        std::memcpy(tokens.data(), raw.data(), tokens.size()*sizeof(llama_token));
+    }
+    ok = ok && spill_get_bytes(f, st.data.main, file_size) && spill_get_bytes(f, st.data.drft, file_size);
+
+    uint64_t n_ckpt = 0;
+    ok = ok && spill_get(f, n_ckpt) && n_ckpt <= 100000;
+
+    for (uint64_t i = 0; ok && i < n_ckpt; ++i) {
+        auto c = std::make_shared<common_prompt_checkpoint>();
+        int32_t id_task = 0;
+        int32_t pos_min = 0;
+        int32_t pos_max = 0;
+        ok = spill_get(f, c->n_tokens) && spill_get(f, id_task) && spill_get(f, pos_min) && spill_get(f, pos_max) &&
+             spill_get_bytes(f, c->data_tgt, file_size) && spill_get_bytes(f, c->data_dft, file_size) && spill_get_bytes(f, c->data_spec, file_size);
+        c->id_task = id_task;
+        c->pos_min = pos_min;
+        c->pos_max = pos_max;
+        if (ok) {
+            st.prompt.checkpoints.push_back(std::move(c));
+        }
+    }
+
+    f.close();
+
+    const std::string path = it->path;
+    const auto lora = it->lora;
+    spilled.erase(it);
+
+    // the file goes with the state: a state that is parked again is written anew
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+
+    if (!ok) {
+        SRV_WRN("%s", "failed to read a parked conversation back\n");
+        return false;
+    }
+
+    st.prompt.tokens = server_tokens(tokens, false);
+    st.prompt.lora   = lora;
+
+    SRV_INF("took a parked conversation of %zu tokens back from disk (%.1f MiB, %.1f ms)\n", tokens.size(),
+            file_size / (1024.0*1024.0), (ggml_time_us() - t_start) / 1000.0);
+
+    states.push_back(std::move(st));
+
+    return true;
 }
 
 //

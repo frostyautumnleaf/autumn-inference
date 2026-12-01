@@ -29,6 +29,7 @@
 #include <cinttypes>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <filesystem>
 #include <random>
@@ -1650,6 +1651,17 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+
+            if (!params_base.cache_disk_dir.empty()) {
+                size_t limit = (size_t) params_base.cache_disk_mib*1024*1024;
+                if (limit == 0) {
+                    std::error_code ec;
+                    std::filesystem::create_directories(params_base.cache_disk_dir, ec);
+                    const auto space = std::filesystem::space(params_base.cache_disk_dir, ec);
+                    limit = ec ? (size_t) 32 << 30 : std::min<size_t>((size_t) 32 << 30, space.available / 4);
+                }
+                prompt_cache->set_spill(params_base.cache_disk_dir, limit);
+            }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
