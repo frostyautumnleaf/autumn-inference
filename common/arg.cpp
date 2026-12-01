@@ -4308,6 +4308,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN_JOINT"));
     add_opt(common_arg(
+        {"--spec-draft-vocab", "--draft-vocab"}, "N",
+        "the MTP draft head scores the first N token ids only: generation 4-8% faster at 65536, but drafts miss the tokens past N (default: 0, the whole vocabulary)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.head_vocab = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB"));
+    add_opt(common_arg(
         {"--spec-lookup"}, "N",
         string_format("prompt lookup: where the text's last N tokens or more occurred before, the tokens that followed there are drafted; 0: off (default: %d)", params.speculative.prompt_lookup.n_match),
         [](common_params & params, int value) {

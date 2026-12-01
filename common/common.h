@@ -354,6 +354,10 @@ struct common_params_speculative_draft {
     // draft model) falls below p_min, as Lamina's --spec-min-p does; off: each token alone is compared with p_min
     bool p_min_joint = true;
 
+    // the MTP head scores the first N token ids only (Lamina's --draft-vocab): 4-8% faster generation, the drafts miss the
+    // tokens past N (0: the whole vocabulary)
+    int32_t head_vocab = 0;
+
     // set by the command line: the model's preset (common_speculative_apply_defaults) leaves these alone
     bool n_max_set = false;
     bool p_min_set = false;

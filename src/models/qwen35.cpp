@@ -664,7 +664,18 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
-    cur = build_lora_mm(head_w, cur);
+    if (cparams.mtp_head_vocab > 0 && cparams.mtp_head_vocab < (uint32_t) head_w->ne[1]) {
+        // Lamina's --draft-vocab: the first N rows of the head, the other tokens at -1000 (a probability of 0)
+        constexpr float big = 1000.0f;
+        const int64_t n_sub = cparams.mtp_head_vocab;
+        ggml_tensor * head_sub = ggml_view_2d(ctx0, head_w, head_w->ne[0], n_sub, head_w->nb[1], 0);
+        cur = ggml_mul_mat(ctx0, head_sub, cur);
+        cur = ggml_scale_bias(ctx0, cur, 1.0f, big);
+        cur = ggml_pad(ctx0, cur, (int) (head_w->ne[1] - n_sub), 0, 0, 0);
+        cur = ggml_scale_bias(ctx0, cur, 1.0f, -big);
+    } else {
+        cur = build_lora_mm(head_w, cur);
+    }
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;

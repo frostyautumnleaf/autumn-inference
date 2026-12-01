@@ -3168,6 +3168,10 @@ void common_speculative_apply_defaults(common_params & params) {
             if (!spec.draft.p_min_set) {
                 spec.draft.p_min = is_moe ? 0.5f : 0.3f;
             }
+            // Lamina's Qwen3.8-27B preset: the draft head scores the first 65,536 token ids
+            if (!is_moe && !params.arg_is_set("--spec-draft-vocab") && !params.arg_is_set("--draft-vocab")) {
+                spec.draft.head_vocab = 65536;
+            }
 
             SPC_INF("MTP block found in the model file, drafting up to %d tokens while their joint probability stays at %.2f or more (%s)\n",
                     spec.draft.n_max, (double) spec.draft.p_min, is_moe ? "MoE" : "dense");
@@ -3204,6 +3208,9 @@ void common_speculative_apply_defaults(common_params & params) {
                     }
                     if (!spec.draft.p_min_set) {
                         spec.draft.p_min = is_moe ? 0.5f : 0.3f;
+                    }
+                    if (!is_moe && !params.arg_is_set("--spec-draft-vocab") && !params.arg_is_set("--draft-vocab")) {
+                        spec.draft.head_vocab = 65536;
                     }
                     SPC_INF("MTP drafter found beside the model: %s, drafting up to %d tokens while their joint probability stays at %.2f or more\n",
                             path.c_str(), spec.draft.n_max, (double) spec.draft.p_min);
