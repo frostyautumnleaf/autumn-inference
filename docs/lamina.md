@@ -24,6 +24,8 @@ a whole into llama.cpp; this is the part that can, and what was left out is list
 | `--draft-vocab 65536`: the draft head scores the first N token ids only | `--spec-draft-vocab N` (the MTP head of Qwen3.5 / 3.6 / 3.8 computes the first N rows of the output matrix, the other tokens get a probability of 0) | 65,536 for dense models with an MTP block |
 | Conversations parked on disk (`--conversation-spill-dir`) | `--cache-disk-dir DIR`, `--cache-disk-mib N`: a prompt-cache state the RAM limit evicts goes to a file (text prompts) and is read back when a request continues it | off, as in Lamina |
 | GPU clock locks (a card's `clocks=MIN-MAX/MEM`, `--clocks-hold`) | `--gpu-clocks MIN-MAX[/MEM]`, `--gpu-clocks-device N`, `--gpu-clocks-hold S`: locked through NVML while the server works, released S seconds after the last request. Needs root | off, as in Lamina |
+| Two-stage prompts (`--prompt-split`): while one GPU runs a chunk's later layers, the other runs the next chunk's first | With 2+ GPUs and `-sm layer` (the default): prompt batches of 4 micro-batches (`-b` = 4 x `-ub`), which turns on llama.cpp's pipeline parallelism, so every GPU works on a different micro-batch at once. **Written without a second GPU to run it on; not measured** | on with 2+ GPUs |
+| The MoE cache over several GPUs | The auto MoE cache takes the free VRAM of all GPUs (split like the layers, as llama.cpp's cache is) and tries smaller sizes if a GPU cannot hold its share | on |
 | Window kernels that decode each weight once for all of a verify window's tokens (`native_mma.cu`) | The few-column tensor-core MMQ of `ggml-cuda` (`mmq-few.cu`) gains **Q2_K** and **IQ3_XXS** decoders (it covered Q3_K..Q6_K, Q8_0, IQ3_S, IQ4_NL, IQ4_XS) | on (for 3+ / 5+ columns on NVIDIA Ampere and later) |
 
 ## Measured
@@ -60,9 +62,12 @@ tokens/s, code 134 -> 149. The clock lock could only be tested up to its refusal
 
 - **Lamina's engines.** The per-model CUDA engines (Flash-Next's hyper-connections and indexer, Hy4-flash, Inkling 2, the
   Qwen3.6 path) and their CUDA-graph windows with host-memory spin hand-offs: llama.cpp's graphs and scheduler do these jobs.
-- **Multi-GPU expert tiers with adaptive swaps, and two-stage prompts (`--prompt-split`).** They need two or more GPUs
-  working together; the development PC has one, and scheduling code that cannot be run is not shipped. llama.cpp's MoE cache
-  already adapts to the routing (per GPU) and `-sm layer` splits a model over GPUs.
+- **Multi-GPU expert tiers.** Lamina's tiers hold the experts after the main GPU's in line and compute them *in the same
+  layer*, in parallel with the main GPU and the CPU. llama.cpp's MoE cache puts each layer's cache on the GPU that owns the
+  layer (and adapts to the routing there), and its scheduler would have to split one MUL_MAT_ID over several GPUs to do the
+  rest; that scheduler change is not made, and it could not be tried on the single GPU of the development PC. For a model that
+  needs more than one GPU, `-sm tensor` (experimental) is the nearest thing llama.cpp has. `scripts/lamina-multigpu-bench.sh`
+  runs the defaults, `--no-lamina-defaults`, `-sm tensor` and a run without the prompt pipeline on one model and prints the speeds.
 - **The retrained draft layer.** It is a trained model file (Flash-Next's MTP layer), not code; llama.cpp has no graph for that
   model. The MTP blocks of Qwen3.5 / 3.6 / 3.8 files are used as they are.
 - **Gyro-L's TQP5/6/7 types.** They are Agention's extension of the GGUF type ids (147-149), with a trellis codebook and

@@ -1315,6 +1315,27 @@ void common_params_apply_lamina_defaults(common_params & params) {
         params.n_batch  = std::max(params.n_batch, params.n_ubatch);
     }
 
+    // several GPUs, layers split over them: prompts in pieces of one micro-batch, so that the GPUs work on consecutive pieces at the
+    // same time (llama.cpp's pipeline parallelism, Lamina's two-stage prompts: --prompt-split). It needs a logical batch of
+    // several micro-batches; 4 x 2,048 tokens (the pipeline keeps up to 4 in flight)
+    {
+        int n_gpu = 0;
+        if (!params.devices.empty()) {
+            for (auto * dev : params.devices) {
+                n_gpu += dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
+            }
+        } else {
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                n_gpu += ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU;
+            }
+        }
+        if (n_gpu >= 2 && params.split_mode == LLAMA_SPLIT_MODE_LAYER && params.n_gpu_layers != 0 &&
+            !params.arg_is_set("-b") && !params.arg_is_set("--batch-size")) {
+            params.n_batch = std::max<int32_t>(params.n_batch, 4*params.n_ubatch);
+            COM_INF("%d GPUs: prompt batches of %d tokens, in micro-batches of %d that the GPUs work on in turn\n", n_gpu, (int) params.n_batch, (int) params.n_ubatch);
+        }
+    }
+
     // an 8-bit KV cache (Lamina's --kv int8 / q8_0): half the memory of f16 for the same text, so a context twice as long
     // fits. only where the flash attention kernels read it for the model's head sizes (64, 128 and 256 on every backend)
     if (!params.arg_is_set("-ctk") && !params.arg_is_set("--cache-type-k") &&
@@ -1647,17 +1668,27 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
         const int64_t leftover = common_free_vram_above_target(params, (draft ? 1536LL : 512LL)*1024*1024);
         if (leftover > 512LL*1024*1024) {
-            llama_context_params cparams_big = cparams;
-            cparams_big.moe_cache_size = moe_cache_probe + (size_t) leftover;
+            // the cache is split over the GPUs like the layers, so the GPU with the least room may not hold its share of all of
+            // the leftover: smaller caches are tried until the context fits
+            const double fractions[] = { 1.0, 0.8, 0.6, 0.4, 0.25 };
 
-            // the context first, its memory is free for the new one
-            llama_free(lctx);
-            lctx = llama_init_from_model(model, cparams_big);
-            if (lctx != NULL) {
-                params.moe_cache_size = cparams_big.moe_cache_size;
-                COM_INF("MoE cache: %.0f MiB of VRAM\n", (double) cparams_big.moe_cache_size/(1024.0*1024.0));
-            } else {
-                COM_WRN("%s", "the context does not fit with a larger MoE cache, using the smallest\n");
+            llama_free(lctx); // its memory is free for the new one
+            lctx = nullptr;
+
+            for (const double f : fractions) {
+                llama_context_params cparams_big = cparams;
+                cparams_big.moe_cache_size = moe_cache_probe + (size_t) (f*(double) leftover);
+
+                lctx = llama_init_from_model(model, cparams_big);
+                if (lctx != NULL) {
+                    params.moe_cache_size = cparams_big.moe_cache_size;
+                    COM_INF("MoE cache: %.0f MiB of VRAM (%.0f%% of what is free)\n", (double) cparams_big.moe_cache_size/(1024.0*1024.0), 100.0*f);
+                    break;
+                }
+                COM_WRN("the context does not fit with a MoE cache of %.0f MiB, trying a smaller one\n", (double) cparams_big.moe_cache_size/(1024.0*1024.0));
+            }
+
+            if (lctx == NULL) {
                 lctx = llama_init_from_model(model, cparams);
                 if (lctx == NULL) {
                     COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
