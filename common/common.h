@@ -701,6 +701,9 @@ struct common_params {
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+    std::string gpu_clocks;              // lock the GPU's graphics (and memory) clocks, "MIN-MAX" or "MIN-MAX/MEM" in MHz, while the server works (empty = the driver's)
+    int32_t gpu_clocks_device = 0;       // its NVML index
+    double  gpu_clocks_hold   = 5.0;     // seconds the lock stays after the last request
     std::string cache_disk_dir;          // conversations the RAM cache evicts are parked in files here, and come back when a request continues them (empty = off)
     int32_t cache_disk_mib      = 0;     // their files' size at most, 0 = the less of 32 GiB and a quarter of the free disk
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise

@@ -57,16 +57,19 @@ In `llama-server`. An option you give always wins over its default.
 | **Prompt cache in RAM**: 16 GiB, or a quarter of the RAM if that is less | on | `--cache-ram` |
 | **Runaway stop**: a reply that repeats one token 256 times ends as `length` | on | `--repeat-stop-tokens N` (0: off) |
 | **MoE models larger than the VRAM**: every expert stays in RAM and the free VRAM caches the ones the conversation uses most | on | `--cpu-moe`, `--n-cpu-moe`, `-ot`, `--moe-cache-mib`, `-ngl` and `--fit off` keep your placement |
+| **Draft head over 65,536 token ids** (Lamina's `--draft-vocab`) for dense models with an MTP block | on | `--spec-draft-vocab N` (0: all) |
+| **Conversations parked on disk**: evicted prompt-cache states go to files and come back when a request continues them | off | `--cache-disk-dir DIR`, `--cache-disk-mib N` |
+| **GPU clock lock** through NVML while the server works (needs root) | off | `--gpu-clocks MIN-MAX[/MEM]`, `--gpu-clocks-device`, `--gpu-clocks-hold` |
 | **Few-column tensor-core kernels** for Q2_K and IQ3_XXS (and the types the fork already had) in verify windows of 3 or more tokens | on | none |
 
 `--no-lamina-defaults` (or `LLAMA_ARG_LAMINA_DEFAULTS=0`) restores llama.cpp's own behaviour for all of them.
 
 ## What is not from Lamina
 
-Lamina's per-model CUDA engines, its multi-GPU expert tiers with adaptive swapping, the retrained draft layer, `--draft-vocab`,
-GPU clock locks, two-stage prompt splitting, conversations parked on disk and its Gyro-L quant types are not part of this fork;
-llama.cpp's own graphs, scheduler and MoE cache do those jobs. [docs/lamina.md](docs/lamina.md) says what was ported, how it was
-measured and why the rest was left out.
+Lamina's per-model CUDA engines, its multi-GPU expert tiers with adaptive swapping and two-stage prompts (both need several GPUs
+to run or check), the retrained draft layer (a model file) and its Gyro-L quant types are not part of this fork; llama.cpp's own
+graphs, scheduler and MoE cache do those jobs. [docs/lamina.md](docs/lamina.md) says what was ported, how it was measured and why
+the rest was left out.
 
 ## Documentation
 

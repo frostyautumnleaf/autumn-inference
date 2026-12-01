@@ -5,6 +5,7 @@
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-decision.h"
+#include "server-gpu-clocks.h"
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
@@ -1132,6 +1133,8 @@ private:
     // slots / clients
     std::vector<server_slot> slots;
 
+    server_gpu_clocks gpu_clocks; // --gpu-clocks
+
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
@@ -1239,6 +1242,10 @@ private:
 
         // Lamina's inference settings, on by default (see common_params_apply_lamina_defaults)
         common_params_apply_lamina_defaults(params_base);
+
+        if (!params_base.gpu_clocks.empty()) {
+            gpu_clocks.start(params_base.gpu_clocks, params_base.gpu_clocks_device, params_base.gpu_clocks_hold);
+        }
 
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
@@ -3614,6 +3621,8 @@ private:
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
         {
             bool all_idle = true;
+
+            gpu_clocks.touch();
 
             for (auto & slot : slots) {
                 if (slot.is_processing() && !slot.audio_wait) {

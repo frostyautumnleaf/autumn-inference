@@ -4338,6 +4338,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_LOOKUP_MAX"));
     add_opt(common_arg(
+        {"--gpu-clocks"}, "MIN-MAX[/MEM]",
+        "lock the GPU's graphics clocks (and memory clock) in MHz through NVML while the server works, e.g. 1395-2100/9751 (Lamina's card setting `clocks`); needs administrator rights (default: the driver's)",
+        [](common_params & params, const std::string & value) {
+            params.gpu_clocks = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_GPU_CLOCKS"));
+    add_opt(common_arg(
+        {"--gpu-clocks-device"}, "N",
+        "the NVML index of the GPU --gpu-clocks locks (default: 0)",
+        [](common_params & params, int value) {
+            params.gpu_clocks_device = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_GPU_CLOCKS_DEVICE"));
+    add_opt(common_arg(
+        {"--gpu-clocks-hold"}, "S",
+        string_format("seconds the clock lock stays after the last request (default: %.1f)", params.gpu_clocks_hold),
+        [](common_params & params, const std::string & value) {
+            params.gpu_clocks_hold = std::stod(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_GPU_CLOCKS_HOLD"));
+    add_opt(common_arg(
         {"--cache-disk-dir"}, "DIR",
         "park the conversations the prompt cache evicts from RAM in files under DIR (Lamina's --conversation-spill-dir); a request that continues one reads it back (default: off)",
         [](common_params & params, const std::string & value) {

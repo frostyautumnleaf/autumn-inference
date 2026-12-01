@@ -21,6 +21,9 @@ a whole into llama.cpp; this is the part that can, and what was left out is list
 | Conversations parked in RAM, 16 GiB (`--conversation-cache-mib`) | `--cache-ram` 16 GiB, or a quarter of the RAM if that is less | on |
 | `--repeat-stop-tokens 256` | a reply that repeats one token 256 times ends as `length` (`--repeat-stop-tokens N`, 0: off) | on |
 | Experts in RAM, the free VRAM as a cache of the experts the conversation uses most | For a MoE model whose files do not fit beside a context: `--cpu-moe` and llama.cpp's MoE cache sized to the VRAM left once the context exists (not where `-ngl`, `-ot`, `--cpu-moe`, `--n-cpu-moe`, `--moe-cache-mib` or `--fit off` are given) | on |
+| `--draft-vocab 65536`: the draft head scores the first N token ids only | `--spec-draft-vocab N` (the MTP head of Qwen3.5 / 3.6 / 3.8 computes the first N rows of the output matrix, the other tokens get a probability of 0) | 65,536 for dense models with an MTP block |
+| Conversations parked on disk (`--conversation-spill-dir`) | `--cache-disk-dir DIR`, `--cache-disk-mib N`: a prompt-cache state the RAM limit evicts goes to a file (text prompts) and is read back when a request continues it | off, as in Lamina |
+| GPU clock locks (a card's `clocks=MIN-MAX/MEM`, `--clocks-hold`) | `--gpu-clocks MIN-MAX[/MEM]`, `--gpu-clocks-device N`, `--gpu-clocks-hold S`: locked through NVML while the server works, released S seconds after the last request. Needs root | off, as in Lamina |
 | Window kernels that decode each weight once for all of a verify window's tokens (`native_mma.cu`) | The few-column tensor-core MMQ of `ggml-cuda` (`mmq-few.cu`) gains **Q2_K** and **IQ3_XXS** decoders (it covered Q3_K..Q6_K, Q8_0, IQ3_S, IQ4_NL, IQ4_XS) | on (for 3+ / 5+ columns on NVIDIA Ampere and later) |
 
 ## Measured
@@ -36,6 +39,7 @@ Edit: a Python file returned with a function renamed; think: an explanation; cod
 | | after | 230 | 98 | 135 |
 | Qwen3.8-27B GSQ-RCO IQ3_XXS (no MTP block) | before | 59 | 59 | 58 |
 | | after | 120 | 58 | 58 |
+| Qwen3.5-9B (MTP file), with `--draft-vocab` | after | 468 | 176 | 218 |
 | Qwen3.6-35B-A3B UD-Q2_K_XL (no MTP block, fits in VRAM) | before | 189 | 189 | 189 |
 | | after | 330 | 185 | 185 |
 | the same with 6.5 GB for it (`--fit-target 8000`), layers by `--fit` | before | 79 | 61 | 61 |
@@ -48,17 +52,25 @@ short context and halves the cache. `ggml-cuda` kernel (4096 x 14336 product, mi
 The MTP + joint-probability chain, on Qwen3.8-27B UD-Q2_K_XL against llama.cpp's own MTP defaults (3 drafts): edit 134 -> 208
 (prompt lookup), code 123 -> 126, think 107 -> 101 (within a run's noise).
 
+Parked conversations (Qwen3.5-4B, a 4.4K-token conversation, the RAM cache holding one): written in 82 ms, read back in 79 ms;
+the request then reads 4 tokens in 17 ms instead of 437 ms. `--draft-vocab 65536` on Qwen3.8-27B UD-Q2_K_XL: thinking 98 -> 111
+tokens/s, code 134 -> 149. The clock lock could only be tested up to its refusal (the development PC's user is not root).
+
 ## Not ported
 
 - **Lamina's engines.** The per-model CUDA engines (Flash-Next's hyper-connections and indexer, Hy4-flash, Inkling 2, the
-  Qwen3.6 path), their CUDA-graph windows with host-memory spin hand-offs, and the multi-GPU expert tiers with adaptive
-  swaps and a built-in routing profile: llama.cpp's graphs, scheduler and MoE cache (LRFU) do these jobs their own way.
+  Qwen3.6 path) and their CUDA-graph windows with host-memory spin hand-offs: llama.cpp's graphs and scheduler do these jobs.
+- **Multi-GPU expert tiers with adaptive swaps, and two-stage prompts (`--prompt-split`).** They need two or more GPUs
+  working together; the development PC has one, and scheduling code that cannot be run is not shipped. llama.cpp's MoE cache
+  already adapts to the routing (per GPU) and `-sm layer` splits a model over GPUs.
+- **The retrained draft layer.** It is a trained model file (Flash-Next's MTP layer), not code; llama.cpp has no graph for that
+  model. The MTP blocks of Qwen3.5 / 3.6 / 3.8 files are used as they are.
+- **Gyro-L's TQP5/6/7 types.** They are Agention's extension of the GGUF type ids (147-149), with a trellis codebook and
+  their own dot-product kernels; there is no model file here to check a port against.
 - **Lamina's CUDA kernels**, with the exception above. Most of them are llama.cpp's (`native_mmvq`, `mmvf`, `native_moe`,
   the router, rope and norm kernels are transcriptions of ggml-cuda at a pinned commit), written for Flash-Next's geometry
   (2,560 hidden, 512 experts / 10 used, head size 256, 12 query heads a KV head) and a bitwise contract; this fork's
   `gated_delta_net.cu`, `fwht.cu`, backend sampling and few-column MMQ already do what Lamina's `fused_gdn`, `kv_q4`,
-  `sampler` and `native_mma` do, more generally. Gyro-L's TQP5/6/7 types are Agention's extension of the GGUF type ids.
-- The draft layer retrained on the engine's output, `--draft-vocab`, the sampled-draft pass chance (`draft_pass.hpp`, fitted
-  to Lamina's own sampler), per-layer-embedding reads from the SSD, RAM-arena placement, GPU clock locks and tier sleep,
-  two-stage prompts (`--prompt-split`), conversation parking on disk, the image encoder and Lamina's server extras
-  (MCP, image generation).
+  `sampler` and `native_mma` do, more generally.
+- The sampled-draft pass chance (`draft_pass.hpp`, fitted to Lamina's own sampler), per-layer-embedding reads from the SSD,
+  RAM-arena placement, tier sleep, the image encoder and Lamina's server extras (MCP, image generation).
