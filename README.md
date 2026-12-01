@@ -1,103 +1,102 @@
-# llama.cpp
+# autumn-inference
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+A fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) that runs with the inference settings of
+[Lamina](https://github.com/eddoursul/Lamina) switched on by default.
 
-<div align="center">
+Lamina is a fast engine for a few model families on consumer NVIDIA cards. It cannot be moved into llama.cpp as a whole, but
+the parts that fit are here: prompt lookup and MTP drafting, an 8-bit KV cache, bigger prompt batches, a larger prompt cache,
+a VRAM cache for the experts of MoE models that do not fit, and tensor-core kernels for the small batches a verify window
+makes. Everything else is llama.cpp, with all of its models, backends and tools.
 
-<b>LLM inference in C/C++</b>
+**Tokens/s on an RTX 5070 Ti (16 GB), greedy, before → after:**
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+| Model | Edit (output quotes the prompt) | Thinking | Code |
+| --- | --- | --- | --- |
+| Qwen3.5-9B (MTP file) | 105 → 351 | 105 → 119 | 104 → 142 |
+| Qwen3.8-27B UD-Q2_K_XL | 60 → 230 | 60 → 98 | 60 → 135 |
+| Qwen3.6-35B-A3B UD-Q2_K_XL, 6.5 GB of VRAM for it | 79 → 140 | 61 → 106 | 61 → 107 |
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+"Before" is `--no-lamina-defaults`. The method and the rest of the numbers are in [docs/lamina.md](docs/lamina.md).
 
-</div>
-
-## Description
-
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
-
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
-
-## Quick start
-
-A few options to get `llama.cpp` installed on your machine:
-
-```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
-```
-
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
-
-Once installed:
+## Build
 
 ```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
+git clone https://github.com/frostyautumnleaf/autumn-inference
+cd autumn-inference
+git checkout lamina-inference-port
 
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+# NVIDIA GPU (set the architecture of your card; 120 is an RTX 50 series)
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j --target llama-server llama-cli llama-completion llama-bench
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+Other backends and platforms build as in llama.cpp: [docs/build.md](docs/build.md).
+
+## Run
+
+```sh
+build/bin/llama-server -m Qwen3.8-27B-UD-Q2_K_XL.gguf
+```
+
+Nothing else is needed: the server finds the model's MTP block (or an `mtp-*.gguf` beside the model file), sizes the KV cache,
+and for a MoE model that does not fit your VRAM places the experts and their cache. It listens on `http://127.0.0.1:8080`
+with llama.cpp's OpenAI-compatible API and its web chat.
+
+## What is on by default
+
+In `llama-server`. An option you give always wins over its default.
+
+| Setting | Default | Options |
+| --- | --- | --- |
+| **Prompt lookup**: where the text's last 16 tokens occurred before, up to 7 of the tokens that followed are drafted. It replaces a draft model's chain only when it offers at least as many tokens. | on | `--spec-lookup N` (0: off), `--spec-lookup-max N` |
+| **MTP drafting** with the model's own block, or an `mtp-*.gguf` beside the file | on | `--spec-type`, `--spec-auto` / `--no-spec-auto` |
+| **Draft chain limit**: drafts continue while their *joint* probability stays above the floor; a dense model drafts up to 7 tokens at 0.3, a MoE model up to 3 at 0.5 | on | `--spec-draft-n-max`, `--spec-draft-p-min`, `--no-spec-draft-p-min-joint` |
+| **8-bit KV cache** where the model's head sizes allow it (64, 128, 256); falls back to f16 if the context cannot be created | on | `-ctk`, `-ctv` |
+| **Prompt chunks** of 2,048 tokens | on | `-ub`, `-b` |
+| **Context checkpoints**: 16 a slot, thinned geometrically back from the end of the conversation | on | `--ctx-checkpoints` |
+| **Prompt cache in RAM**: 16 GiB, or a quarter of the RAM if that is less | on | `--cache-ram` |
+| **Runaway stop**: a reply that repeats one token 256 times ends as `length` | on | `--repeat-stop-tokens N` (0: off) |
+| **MoE models larger than the VRAM**: every expert stays in RAM and the free VRAM caches the ones the conversation uses most | on | `--cpu-moe`, `--n-cpu-moe`, `-ot`, `--moe-cache-mib`, `-ngl` and `--fit off` keep your placement |
+| **Few-column tensor-core kernels** for Q2_K and IQ3_XXS (and the types the fork already had) in verify windows of 3 or more tokens | on | none |
+
+`--no-lamina-defaults` (or `LLAMA_ARG_LAMINA_DEFAULTS=0`) restores llama.cpp's own behaviour for all of them.
+
+## What is not from Lamina
+
+Lamina's per-model CUDA engines, its multi-GPU expert tiers with adaptive swapping, the retrained draft layer, `--draft-vocab`,
+GPU clock locks, two-stage prompt splitting, conversations parked on disk and its Gyro-L quant types are not part of this fork;
+llama.cpp's own graphs, scheduler and MoE cache do those jobs. [docs/lamina.md](docs/lamina.md) says what was ported, how it was
+measured and why the rest was left out.
 
 ## Documentation
 
-#### Tools
+This fork:
+- [docs/lamina.md](docs/lamina.md): the ported settings, measurements, and what was left out
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
-
-#### Development
-
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
+llama.cpp:
+- [llama-server](tools/server/README.md), [llama-cli](tools/cli/README.md), [llama-completion](tools/completion/README.md)
+- [How to build](docs/build.md), [Docker](docs/docker.md), [Multi-GPU](docs/multi-gpu.md)
 - [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+- [GBNF grammars](grammars/README.md), [Multimodal](docs/multimodal)
 
-## Contributing
+## Tests
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+```sh
+cmake --build build --target test-prompt-lookup test-arg-parser test-backend-ops
+build/bin/test-prompt-lookup
+build/bin/test-arg-parser
+build/bin/test-backend-ops test -o MUL_MAT -b CUDA0
+```
 
-## Acknowledgements
+## License and credits
 
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+MIT, as llama.cpp and Lamina.
+
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) and [ggml](https://github.com/ggml-org/ggml) by Georgi Gerganov and
+  contributors: everything not listed below.
+- [Lamina](https://github.com/eddoursul/Lamina) by eddoursul (itself a fork of [Strata](https://github.com/Niko1221/Strata) by
+  Niko1221): the prompt lookup drafter, the draft chain and its presets, the checkpoint and cache settings, the MoE expert placement
+  and the few-column kernel approach.
+- The libraries llama.cpp builds on: [cpp-httplib](https://github.com/yhirose/cpp-httplib),
+  [stb](https://github.com/nothings/stb), [nlohmann/json](https://github.com/nlohmann/json),
+  [miniaudio](https://github.com/mackron/miniaudio), [subprocess.h](https://github.com/sheredom/subprocess.h).
