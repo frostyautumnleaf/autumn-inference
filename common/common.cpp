@@ -1235,6 +1235,127 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
+// the attention head sizes of a model file, 0 if they cannot be told: the K cache and the V cache's
+static void common_gguf_attn_head_sizes(const std::string & path, int64_t & n_embd_head_k, int64_t & n_embd_head_v) {
+    n_embd_head_k = 0;
+    n_embd_head_v = 0;
+
+    struct gguf_init_params gguf_params = {
+        /* .no_alloc = */ true,
+        /* .ctx      = */ nullptr,
+    };
+
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(path.c_str(), gguf_params));
+    if (!gguf_ctx) {
+        return;
+    }
+
+    const int64_t arch_id = gguf_find_key(gguf_ctx.get(), "general.architecture");
+    if (arch_id < 0 || gguf_get_kv_type(gguf_ctx.get(), arch_id) != GGUF_TYPE_STRING) {
+        return;
+    }
+    const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
+
+    // a key that is a number, or an array of numbers (per layer): the largest
+    auto get_max = [&](const std::string & key) -> int64_t {
+        const int64_t id = gguf_find_key(gguf_ctx.get(), key.c_str());
+        if (id < 0) {
+            return 0;
+        }
+        const enum gguf_type type = gguf_get_kv_type(gguf_ctx.get(), id);
+        if (type == GGUF_TYPE_UINT32) {
+            return gguf_get_val_u32(gguf_ctx.get(), id);
+        }
+        if (type == GGUF_TYPE_INT32) {
+            return gguf_get_val_i32(gguf_ctx.get(), id);
+        }
+        if (type == GGUF_TYPE_ARRAY) {
+            const enum gguf_type type_arr = gguf_get_arr_type(gguf_ctx.get(), id);
+            const size_t n = gguf_get_arr_n(gguf_ctx.get(), id);
+            const void * data = gguf_get_arr_data(gguf_ctx.get(), id);
+            int64_t res = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (type_arr == GGUF_TYPE_UINT32) {
+                    res = std::max<int64_t>(res, ((const uint32_t *) data)[i]);
+                } else if (type_arr == GGUF_TYPE_INT32) {
+                    res = std::max<int64_t>(res, ((const int32_t *) data)[i]);
+                }
+            }
+            return res;
+        }
+        return 0;
+    };
+
+    n_embd_head_k = get_max(arch + ".attention.key_length");
+    n_embd_head_v = get_max(arch + ".attention.value_length");
+
+    if (n_embd_head_k == 0 || n_embd_head_v == 0) {
+        const int64_t n_embd = get_max(arch + ".embedding_length");
+        const int64_t n_head = get_max(arch + ".attention.head_count");
+        if (n_embd > 0 && n_head > 0) {
+            if (n_embd_head_k == 0) {
+                n_embd_head_k = n_embd / n_head;
+            }
+            if (n_embd_head_v == 0) {
+                n_embd_head_v = n_embd / n_head;
+            }
+        }
+    }
+}
+
+void common_params_apply_lamina_defaults(common_params & params) {
+    if (!params.lamina_defaults) {
+        return;
+    }
+
+    // prompt batches of 2,048 tokens: each batch reads every expert it uses once, so larger ones read prompts faster
+    // (Lamina's --prefill: 2,048 for the Qwen3.6 and Qwen3.8-27B, up to 16,384 for the larger ones)
+    if (!params.arg_is_set("-ub") && !params.arg_is_set("--ubatch-size") && params.n_ubatch < 2048) {
+        params.n_ubatch = 2048;
+        params.n_batch  = std::max(params.n_batch, params.n_ubatch);
+    }
+
+    // an 8-bit KV cache (Lamina's --kv int8 / q8_0): half the memory of f16 for the same text, so a context twice as long
+    // fits. only where the flash attention kernels read it for the model's head sizes (64, 128 and 256 on every backend)
+    if (!params.arg_is_set("-ctk") && !params.arg_is_set("--cache-type-k") &&
+        !params.arg_is_set("-ctv") && !params.arg_is_set("--cache-type-v") &&
+        params.cache_type_k == GGML_TYPE_F16 && params.cache_type_v == GGML_TYPE_F16 &&
+        params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && !params.model.path.empty()) {
+        int64_t head_k = 0;
+        int64_t head_v = 0;
+        common_gguf_attn_head_sizes(params.model.path, head_k, head_v);
+
+        const auto head_ok = [](int64_t n) { return n == 64 || n == 128 || n == 256; };
+        if (head_ok(head_k) && head_ok(head_v)) {
+            params.cache_type_k       = GGML_TYPE_Q8_0;
+            params.cache_type_v       = GGML_TYPE_Q8_0;
+            params.cache_type_lamina  = true;
+            COM_INF("%s", "KV cache: q8_0 (--no-lamina-defaults or -ctk/-ctv for another type)\n");
+        }
+    }
+
+    // the checkpoints of a conversation's state (a recurrent model's states, a sliding window's cells): 16 of them
+    if (!params.arg_is_set("-ctxcp") && !params.arg_is_set("--ctx-checkpoints") && !params.arg_is_set("--swa-checkpoints")) {
+        params.n_ctx_checkpoints = std::min(params.n_ctx_checkpoints, 16);
+    }
+
+    // conversations parked in RAM: 16 GiB, but no more than a quarter of the RAM (Lamina's --conversation-cache-mib)
+    if (!params.arg_is_set("-cram") && !params.arg_is_set("--cache-ram") && !params.cache_ram_explicit) {
+        size_t free = 0;
+        size_t total = 0;
+        if (auto * dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+            ggml_backend_dev_memory(dev, &free, &total);
+        }
+        const int64_t quarter_mib = (int64_t) (total / 4 / (1024 * 1024));
+        if (quarter_mib > params.cache_ram_mib) {
+            params.cache_ram_mib = (int32_t) std::min<int64_t>(16384, quarter_mib);
+        }
+    }
+
+    // speculative decoding: the model's MTP block and prompt lookup
+    common_speculative_apply_defaults(params);
+}
+
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
     if (!params.fit_params) {
         return;

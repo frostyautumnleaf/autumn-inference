@@ -101,6 +101,8 @@ add_library(${TARGET}
     ngram-map.h
     ngram-mod.cpp
     ngram-mod.h
+    prompt-lookup.cpp
+    prompt-lookup.h
     peg-parser.cpp
     peg-parser.h
     preset.cpp

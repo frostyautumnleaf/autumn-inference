@@ -187,6 +187,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_PROMPT_LOOKUP,  // prompt lookup: the continuation of the longest earlier match of the text's suffix (from Lamina)
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -349,6 +350,14 @@ struct common_params_speculative_draft {
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
+    // the chain of drafts stops when the joint probability of its tokens (the product of their probabilities under the
+    // draft model) falls below p_min, as Lamina's --spec-min-p does; off: each token alone is compared with p_min
+    bool p_min_joint = true;
+
+    // set by the command line: the model's preset (common_speculative_apply_defaults) leaves these alone
+    bool n_max_set = false;
+    bool p_min_set = false;
+
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
@@ -386,6 +395,11 @@ struct common_params_speculative_ngram_map {
     uint16_t min_hits = 1;  // minimum hits at ngram/mgram lookup for mgram to be proposed
 };
 
+struct common_params_speculative_prompt_lookup {
+    int32_t n_match = 16; // the text's last n_match tokens or more must have occurred before (0: off)
+    int32_t n_max   = 7;  // up to n_max of the tokens that followed there are the drafts
+};
+
 struct common_params_speculative_ngram_cache {
     std::string lookup_cache_static;  // path of static ngram cache file for lookup decoding
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
@@ -407,6 +421,11 @@ struct common_params_speculative {
 
     common_params_speculative_ngram_cache ngram_cache;
 
+    common_params_speculative_prompt_lookup prompt_lookup;
+
+    // with no --spec-type: the speculative decoding Lamina runs by default, see common_speculative_apply_defaults
+    bool auto_defaults = true;
+
     bool has_dft() const {
         return !draft.mparams.empty();
     }
@@ -425,7 +444,16 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        // the matches of prompt lookup are verified with the same snapshots
+        const bool needs_rs_seq_lookup = prompt_lookup.n_match > 0 && std::any_of(types.begin(), types.end(), [&](auto t) {
+            return t == COMMON_SPECULATIVE_TYPE_PROMPT_LOOKUP;
+        });
+
+        uint32_t n = needs_rs_seq ? (uint32_t) std::max(0, draft.n_max) : 0u;
+        if (needs_rs_seq_lookup) {
+            n = std::max(n, (uint32_t) std::max(0, prompt_lookup.n_max));
+        }
+        return n;
     }
 };
 
@@ -475,6 +503,16 @@ struct lr_opt {
 struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
 
 struct common_params {
+    // the names of the arguments given on the command line or by the environment (all their spellings), so that the
+    // defaults Lamina's inference settings change (common_params_apply_lamina_defaults) leave what the user chose alone
+    std::set<std::string> explicit_args;
+    bool arg_is_set(const std::string & name) const { return explicit_args.count(name) > 0; }
+
+    // the inference settings of Lamina that are on by default: bigger prompt batches, an 8-bit KV cache, speculative
+    // decoding (the model's MTP block and prompt lookup), a larger prompt cache; --no-lamina-defaults leaves them all out
+    bool lamina_defaults = true;
+    bool cache_type_lamina = false; // the KV cache types were set by those defaults: a context that cannot be created with them falls back to f16
+
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
@@ -660,6 +698,7 @@ struct common_params {
     bool    cache_prompt        = true;  // whether to enable prompt caching
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
+    int32_t repeat_stop_tokens  = 256;   // a reply that repeats one token this many times ends as "length" (0 = off)
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
@@ -1038,6 +1077,12 @@ private:
 };
 
 using common_init_result_ptr = std::unique_ptr<common_init_result>;
+
+// Lamina's inference settings, on by default (unless --no-lamina-defaults), each one left alone where the command line
+// sets it: prompt batches of 2,048 tokens, an 8-bit KV cache where the model's attention heads allow it (f16 if the
+// context cannot be created with it), 16 context checkpoints a slot, a prompt cache in RAM of up to 16 GiB, and the
+// speculative decoding of common_speculative_apply_defaults; called by the server before it loads a model
+void common_params_apply_lamina_defaults(common_params & params);
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 

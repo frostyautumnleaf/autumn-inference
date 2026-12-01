@@ -326,6 +326,10 @@ struct server_slot {
     // effective generation limit for the current task, -1 means unlimited
     int32_t n_predict_max = -1;
 
+    // the run of one token the reply ends in (Lamina's --repeat-stop-tokens)
+    llama_token tok_repeat = LLAMA_TOKEN_NULL;
+    int32_t     n_repeat   = 0;
+
     size_t last_nl_pos = 0;
 
     common_chat_input generated;
@@ -464,6 +468,8 @@ struct server_slot {
         n_accepted_per_pos.clear();
 
         n_predict_max = -1;
+        tok_repeat    = LLAMA_TOKEN_NULL;
+        n_repeat      = 0;
 
         llama_set_sampler(ctx_tgt, id, nullptr);
 
@@ -1229,6 +1235,10 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+
+        // Lamina's inference settings, on by default (see common_params_apply_lamina_defaults)
+        common_params_apply_lamina_defaults(params_base);
+
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -1324,6 +1334,16 @@ private:
         }
 
         llama_init = common_init_from_params(params_base);
+
+        // the 8-bit KV cache is Lamina's default, not the user's choice: where the context cannot be created with it, f16
+        if (llama_init->model() != nullptr && llama_init->context() == nullptr && params_base.cache_type_lamina) {
+            SRV_WRN("%s", "failed to create the context with a q8_0 KV cache, trying f16\n");
+            params_base.cache_type_k      = GGML_TYPE_F16;
+            params_base.cache_type_v      = GGML_TYPE_F16;
+            params_base.cache_type_lamina = false;
+            llama_init.reset();
+            llama_init = common_init_from_params(params_base);
+        }
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
@@ -2179,6 +2199,24 @@ private:
                     slot.prompt.n_tokens(), slot.task->n_tokens(), (int) slot.stats.n_gen, slot.n_ctx);
         }
 
+        // a reply that repeats one token N times has run away (Lamina: ends as "length")
+        if (params_base.repeat_stop_tokens > 0 && slot.has_next_token) {
+            if (result.tok == slot.tok_repeat) {
+                slot.n_repeat++;
+            } else {
+                slot.tok_repeat = result.tok;
+                slot.n_repeat   = 1;
+            }
+
+            if (slot.n_repeat >= params_base.repeat_stop_tokens) {
+                slot.truncated      = true;
+                slot.stop           = STOP_TYPE_LIMIT;
+                slot.has_next_token = false;
+
+                SLT_WRN(slot, "stopped: token %d repeated %d times\n", (int) slot.tok_repeat, (int) slot.n_repeat);
+            }
+        }
+
         // check the limits
         if (slot.stats.n_gen > 0 && slot.has_next_token && !slot.has_budget()) {
             slot.stop           = STOP_TYPE_LIMIT;
@@ -2719,12 +2757,39 @@ private:
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
 
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+            // Lamina's prompt cache: past the limit the checkpoints thin out geometrically back from the end of the
+            // conversation, the first one kept, so that a client that rewrites its history d tokens back (an agent's last
+            // message, a regenerated answer) finds a checkpoint within about 2d of it, and a long conversation still
+            // finds its start. the one to drop is the one whose neighbours are the closest together for its age
+            auto it_drop = slot.prompt.checkpoints.begin();
+
+            if (slot.prompt.checkpoints.size() >= 3) {
+                const int64_t n_end = slot.prompt.n_tokens();
+
+                std::vector<decltype(it_drop)> its;
+                for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ++it) {
+                    its.push_back(it);
+                }
+
+                double score_min = -1.0;
+                for (size_t i = 1; i + 1 < its.size(); ++i) {
+                    const int64_t span = (*its[i + 1])->n_tokens - (*its[i - 1])->n_tokens;
+                    const int64_t age  = std::max<int64_t>(1, n_end - (*its[i])->n_tokens);
+                    const double score = (double) span / (double) age;
+                    if (score_min < 0.0 || score < score_min) {
+                        score_min = score;
+                        it_drop   = its[i];
+                    }
+                }
+            }
+
+            const auto & cur = **it_drop;
+
+            SLT_TRC(slot, "thinning out the context checkpoints: erasing (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            slot.prompt.checkpoints.erase(it_drop);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate

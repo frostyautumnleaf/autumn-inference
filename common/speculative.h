@@ -17,6 +17,14 @@ std::vector<enum common_speculative_type> common_speculative_types_from_names(co
 // infer the spec types from the GGUF metadata of a draft model; empty if unknown
 std::vector<enum common_speculative_type> common_speculative_types_from_gguf(const std::string & path);
 
+// speculative decoding as Lamina runs it by default, when no --spec-type is given (and unless --no-spec-auto):
+//   - prompt lookup (--spec-lookup 16): where the text's last 16 tokens occurred before, the tokens that followed there
+//   - the model's MTP block, when the model file has one, with the draft limits of its kind (a dense model drafts up to
+//     7 tokens while their joint probability stays at 0.3 or more, a MoE model up to 3 at 0.5), except for the limits
+//     the command line sets
+// call it after the model's path is known and before the model is loaded
+void common_speculative_apply_defaults(common_params & params);
+
 // convert string to type
 enum common_speculative_type common_speculative_type_from_name(const std::string & name);
 

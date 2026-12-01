@@ -8,12 +8,14 @@
 #include "ngram-cache.h"
 #include "ngram-map.h"
 #include "ngram-mod.h"
+#include "prompt-lookup.h"
 #include "sampling.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -82,7 +84,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"prompt-lookup",  COMMON_SPECULATIVE_TYPE_PROMPT_LOOKUP}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -358,6 +361,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
 
+        // the product of the probabilities of the tokens drafted so far
+        std::vector<float> joint(n_seq, 1.0f);
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
 
@@ -367,6 +373,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             n_drafting++;
             drafting[seq_id] = true;
+            joint[seq_id] = 1.0f;
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
             if (!params.probabilistic) {
                 dp.result_q = nullptr;
@@ -419,8 +426,10 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                // only collect very high-confidence draft tokens: the chain goes on while its joint probability
+                // (Lamina's --spec-min-p) or, without --spec-draft-p-min-joint, each token's alone stays at p_min or more
+                const float p_chain = params.p_min_joint ? joint[seq_id] * cur_p->data[0].p : cur_p->data[0].p;
+                if (p_chain < params.p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -428,6 +437,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 }
 
                 common_sampler_accept(smpl, id, true);
+                joint[seq_id] *= cur_p->data[0].p;
 
                 auto & dp = dparams.at(seq_id);
                 auto & result = *dp.result;
@@ -2251,6 +2261,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
 
+        // the product of the probabilities of the tokens drafted so far
+        std::vector<float> joint(n_seq, 1.0f);
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
 
@@ -2260,6 +2273,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             n_drafting++;
             drafting[seq_id] = true;
+            joint[seq_id] = 1.0f;
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
             if (!params.probabilistic) {
                 dp.result_q = nullptr;
@@ -2336,8 +2350,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                // only collect very high-confidence draft tokens: the chain goes on while its joint probability
+                // (Lamina's --spec-min-p) or, without --spec-draft-p-min-joint, each token's alone stays at p_min or more
+                const float p_chain = params.p_min_joint ? joint[seq_id] * cur_p->data[0].p : cur_p->data[0].p;
+                if (p_chain < params.p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2345,6 +2361,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 common_sampler_accept(smpl, id, true);
+                joint[seq_id] *= cur_p->data[0].p;
 
                 auto & dp = dparams.at(seq_id);
                 auto & result = *dp.result;
@@ -2451,6 +2468,69 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+    }
+};
+
+// prompt lookup (ported from Lamina): where the text's last n_match tokens or more occurred before, the tokens that
+// followed there are the drafts. needs no model: an answer that quotes its prompt (an edit, a refactor) passes many tokens a step
+struct common_speculative_impl_prompt_lookup : public common_speculative_impl {
+    common_params_speculative_prompt_lookup params;
+
+    // a match shorter than this does not replace the drafts of a draft model (see Lamina: the chain's own length)
+    int32_t n_min_draft;
+
+    std::vector<common_prompt_lookup> lookups;
+
+    common_speculative_impl_prompt_lookup(const common_params_speculative & params, uint32_t n_seq, int32_t n_min_draft)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_PROMPT_LOOKUP, n_seq, params.prompt_lookup.n_max)
+        , params(params.prompt_lookup)
+        , n_min_draft(std::max(1, n_min_draft)) {
+        SPC_TRC("%s", "adding speculative implementation 'prompt-lookup'\n");
+        SPC_TRC("- n_match=%d, n_max=%d, n_min_draft=%d\n", this->params.n_match, this->params.n_max, this->n_min_draft);
+
+        lookups.reserve(n_seq);
+        for (uint32_t i = 0; i < n_seq; ++i) {
+            lookups.emplace_back(this->params.n_match, 32, 1u << 16);
+        }
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        lookups[seq_id].assign(prompt.data(), prompt.size());
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+
+            auto & lookup = lookups[seq_id];
+
+            // the history is the prompt and the last token: only what changed since the last call is indexed
+            lookup.assign(dp.prompt->data(), dp.prompt->size());
+            lookup.append(dp.id_last);
+
+            const int32_t k_max = dp.n_max > 0 ? std::min(dp.n_max, params.n_max) : params.n_max;
+
+            auto & result = *dp.result;
+            result.resize(std::max(0, k_max));
+
+            const int k = lookup.propose(k_max, result.data());
+            if (k < n_min_draft) {
+                result.clear();
+                continue;
+            }
+
+            result.resize(k);
+        }
+    }
+
+    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
     }
 };
 
@@ -2947,6 +3027,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_PROMPT_LOOKUP:  return "prompt-lookup";
         default:                                     return "unknown";
     }
 }
@@ -3013,6 +3094,134 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
     return { type };
 }
 
+// what the speculative defaults need to know of a model file: whether it holds an MTP block and whether it is a MoE
+struct spec_gguf_info {
+    bool    has_mtp  = false;
+    int64_t n_expert = 0;
+};
+
+static spec_gguf_info spec_gguf_read_info(const std::string & path) {
+    spec_gguf_info info;
+
+    struct gguf_init_params gguf_params = {
+        /* .no_alloc = */ true,
+        /* .ctx      = */ nullptr,
+    };
+
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(path.c_str(), gguf_params));
+    if (!gguf_ctx) {
+        return info;
+    }
+
+    const int64_t arch_id = gguf_find_key(gguf_ctx.get(), "general.architecture");
+    if (arch_id < 0 || gguf_get_kv_type(gguf_ctx.get(), arch_id) != GGUF_TYPE_STRING) {
+        return info;
+    }
+
+    const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
+    if (arch == "dflash") {
+        return info;
+    }
+
+    const int64_t id_blocks = gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str());
+    if (id_blocks >= 0) {
+        const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), id_blocks);
+        info.has_mtp = block_count > 0 &&
+            gguf_find_tensor(gguf_ctx.get(), ("blk." + std::to_string(block_count - 1) + ".nextn.eh_proj.weight").c_str()) >= 0;
+    }
+
+    const int64_t id_expert = gguf_find_key(gguf_ctx.get(), (arch + ".expert_count").c_str());
+    if (id_expert >= 0 && gguf_get_kv_type(gguf_ctx.get(), id_expert) == GGUF_TYPE_UINT32) {
+        info.n_expert = gguf_get_val_u32(gguf_ctx.get(), id_expert);
+    }
+
+    return info;
+}
+
+void common_speculative_apply_defaults(common_params & params) {
+    auto & spec = params.speculative;
+
+    if (!spec.auto_defaults) {
+        return;
+    }
+
+    // an explicit --spec-type, or a draft that selected its own type, is the user's choice
+    if (spec.types != std::vector<enum common_speculative_type>{COMMON_SPECULATIVE_TYPE_NONE}) {
+        return;
+    }
+
+    std::vector<enum common_speculative_type> types;
+
+    // the model's own MTP block, unless a draft model was given (its type was inferred by the model handler)
+    if (!spec.has_dft() && !params.model.path.empty()) {
+        const spec_gguf_info info = spec_gguf_read_info(params.model.path);
+
+        if (info.has_mtp) {
+            types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
+
+            // Lamina's presets: a dense model verifies a longer chain (the weights are read once for all of it), a MoE
+            // model's every further token routes its own experts, so its chain is shorter and stricter
+            const bool is_moe = info.n_expert > 0;
+            if (!spec.draft.n_max_set) {
+                spec.draft.n_max = is_moe ? 3 : 7;
+            }
+            if (!spec.draft.p_min_set) {
+                spec.draft.p_min = is_moe ? 0.5f : 0.3f;
+            }
+
+            SPC_INF("MTP block found in the model file, drafting up to %d tokens while their joint probability stays at %.2f or more (%s)\n",
+                    spec.draft.n_max, (double) spec.draft.p_min, is_moe ? "MoE" : "dense");
+        }
+    }
+
+    // a model file without the block, and an MTP file beside it (mtp-*.gguf, as unsloth ships them): Lamina's server
+    // finds the drafter beside the model
+    if (types.empty() && !spec.has_dft() && !params.model.path.empty()) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path dir = fs::path(params.model.path).parent_path();
+        if (fs::is_directory(dir, ec)) {
+            std::vector<std::string> found;
+            for (const auto & entry : fs::directory_iterator(dir, ec)) {
+                std::string name = entry.path().filename().string();
+                std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
+                if (entry.is_regular_file(ec) && name.size() > 5 && name.compare(0, 3, "mtp") == 0 &&
+                    name.compare(name.size() - 5, 5, ".gguf") == 0) {
+                    found.push_back(entry.path().string());
+                }
+            }
+            std::sort(found.begin(), found.end());
+            for (const auto & path : found) {
+                // the drafter of this model: an MTP block with the model's embedding width
+                if (common_speculative_types_from_gguf(path) == std::vector<enum common_speculative_type>{COMMON_SPECULATIVE_TYPE_DRAFT_MTP}) {
+                    spec.draft.mparams.path = path;
+                    types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
+
+                    const spec_gguf_info info = spec_gguf_read_info(path);
+                    const bool is_moe = info.n_expert > 0;
+                    if (!spec.draft.n_max_set) {
+                        spec.draft.n_max = is_moe ? 3 : 7;
+                    }
+                    if (!spec.draft.p_min_set) {
+                        spec.draft.p_min = is_moe ? 0.5f : 0.3f;
+                    }
+                    SPC_INF("MTP drafter found beside the model: %s, drafting up to %d tokens while their joint probability stays at %.2f or more\n",
+                            path.c_str(), spec.draft.n_max, (double) spec.draft.p_min);
+                    break;
+                }
+            }
+        }
+    }
+
+    if (spec.prompt_lookup.n_match > 0 && spec.prompt_lookup.n_max > 0) {
+        types.push_back(COMMON_SPECULATIVE_TYPE_PROMPT_LOOKUP);
+    }
+
+    if (!types.empty()) {
+        spec.types = types;
+    }
+}
+
 static uint32_t common_get_enabled_speculative_configs(const std::vector<common_speculative_type> & configs) {
     uint32_t result = 0;
     for (size_t i = 0; i < configs.size(); i++) {
@@ -3049,6 +3258,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 n_max = std::max(n_max, (int32_t) 8);
+                break;
+            case COMMON_SPECULATIVE_TYPE_PROMPT_LOOKUP:
+                n_max = std::max(n_max, std::max(0, spec->prompt_lookup.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
@@ -3338,10 +3550,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_PROMPT_LOOKUP, params.prompt_lookup.n_match > 0 && params.prompt_lookup.n_max > 0);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
@@ -3358,6 +3571,24 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     }
 
     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
+
+    // the draft models of the configs (a type that is enabled but has no context to run on is not one)
+    uint32_t enabled_draft_types = 0;
+    for (const common_speculative_config & config : configs) {
+        switch (config.type) {
+            case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+                enabled_draft_types |= 1u << config.type;
+                break;
+            default:
+                break;
+        }
+    }
 
     for (const common_speculative_config & config : configs) {
         switch (config.type) {
@@ -3453,6 +3684,14 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(create_state_ngram_cache(config, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_PROMPT_LOOKUP: {
+                // a match replaces the drafts of a draft model only where it offers at least as many as the chain would
+                // (Lamina: a window's drafts from the lookup when they are no fewer than the window's size)
+                const bool has_draft_model = (enabled_draft_types != 0);
+                const int32_t n_min_draft = has_draft_model ? std::min(params.draft.n_max + 1, 4) : 1;
+                impls.push_back(std::make_unique<common_speculative_impl_prompt_lookup>(config.params, n_seq, n_min_draft));
+                break;
+            }
             default:
                 break;
         }
@@ -3472,6 +3711,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            case COMMON_SPECULATIVE_TYPE_PROMPT_LOOKUP:
                 return false;
             default:
                 return true;

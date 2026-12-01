@@ -809,6 +809,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     for (auto & opt : ctx_arg.options) {
         std::string value;
         if (opt.get_value_from_env(value)) {
+            params.explicit_args.insert(opt.args.begin(), opt.args.end());
             try {
                 if (opt.handler_void && is_truthy(value)) {
                     opt.handler_void(params);
@@ -860,6 +861,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             auto & tmp = arg_to_options[arg];
             auto opt = *tmp.first;
             bool is_positive = tmp.second;
+            params.explicit_args.insert(opt.args.begin(), opt.args.end());
+            params.explicit_args.insert(opt.args_neg.begin(), opt.args_neg.end());
             if (opt.has_value_from_env()) {
                 fprintf(stderr, "warn: %s environment variable is set, but will be overwritten by command line argument %s\n", opt.env, arg.c_str());
             }
@@ -4227,6 +4230,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max = value;
+            params.speculative.draft.n_max_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
@@ -4288,11 +4292,69 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_SPLIT"));
     add_opt(common_arg(
         {"--spec-draft-p-min", "--draft-p-min"}, "P",
-        string_format("minimum speculative decoding probability (greedy) (default: %.2f)", (double)params.speculative.draft.p_min),
+        string_format("minimum speculative decoding probability: the chain of drafts stops when the joint probability of its tokens under the draft model falls below it (default: %.2f; with the default speculative decoding, the model's preset)", (double)params.speculative.draft.p_min),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.p_min = std::stof(value);
+            params.speculative.draft.p_min_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
+    add_opt(common_arg(
+        {"--spec-draft-p-min-joint"},
+        {"--no-spec-draft-p-min-joint"},
+        string_format("compare the joint probability of the drafts (the product of their probabilities) with --spec-draft-p-min instead of each token's alone (default: %s)",
+                      params.speculative.draft.p_min_joint ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.draft.p_min_joint = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN_JOINT"));
+    add_opt(common_arg(
+        {"--spec-lookup"}, "N",
+        string_format("prompt lookup: where the text's last N tokens or more occurred before, the tokens that followed there are drafted; 0: off (default: %d)", params.speculative.prompt_lookup.n_match),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 1024) {
+                throw std::invalid_argument("--spec-lookup must be between 0 and 1024 inclusive");
+            }
+            params.speculative.prompt_lookup.n_match = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_LOOKUP"));
+    add_opt(common_arg(
+        {"--spec-lookup-max"}, "N",
+        string_format("prompt lookup: draft up to N of the tokens that followed the match (default: %d)", params.speculative.prompt_lookup.n_max),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 1024) {
+                throw std::invalid_argument("--spec-lookup-max must be between 1 and 1024 inclusive");
+            }
+            params.speculative.prompt_lookup.n_max = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_LOOKUP_MAX"));
+    add_opt(common_arg(
+        {"--repeat-stop-tokens"}, "N",
+        string_format("a reply that repeats one token N times ends as \"length\" (default: %d, 0 = off)", params.repeat_stop_tokens),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.repeat_stop_tokens = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REPEAT_STOP_TOKENS"));
+    add_opt(common_arg(
+        {"--lamina-defaults"},
+        {"--no-lamina-defaults"},
+        string_format("the inference settings of Lamina, each left alone where its own option is given: 2048-token prompt batches, an 8-bit KV cache, a prompt cache of up to 16 GiB, speculative decoding with the model's MTP block and prompt lookup (default: %s)",
+                      params.lamina_defaults ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.lamina_defaults = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_LAMINA_DEFAULTS"));
+    add_opt(common_arg(
+        {"--spec-auto"},
+        {"--no-spec-auto"},
+        string_format("with no --spec-type: speculate with the model's MTP block when its file has one and with prompt lookup (default: %s)",
+                      params.speculative.auto_defaults ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.auto_defaults = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_AUTO"));
     add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},
@@ -4361,6 +4423,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             const auto types_str = string_split<std::string>(value, ',');
             auto types = common_speculative_types_from_names(types_str);
             params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
+            // an explicit --spec-type, even "none", is the user's choice: no default speculation
+            params.speculative.auto_defaults = false;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
     add_opt(common_arg(
