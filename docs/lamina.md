@@ -1,0 +1,64 @@
+# Lamina's inference settings in llama.cpp
+
+This branch ports what [Lamina](https://github.com/eddoursul/Lamina) (MIT; a fork of Strata) does to make inference fast
+and that fits llama.cpp's architecture. Everything below is **on by default** in `llama-server`; an option given on the
+command line always wins, and `--no-lamina-defaults` (`LLAMA_ARG_LAMINA_DEFAULTS=0`) turns the whole set off.
+
+Lamina is a separate engine (hand-written CUDA engines for a few model families, its own server). It cannot be ported as
+a whole into llama.cpp; this is the part that can, and what was left out is listed at the end.
+
+## What is ported
+
+| Lamina | llama.cpp here | Default |
+| --- | --- | --- |
+| Prompt lookup (`--spec-lookup 16`): where the text's last 16 tokens occurred before, up to 7 of the tokens that followed there are the step's drafts. Replaces a draft model's chain only when it offers at least as many tokens. | New speculative type `prompt-lookup` (`common/prompt-lookup.{h,cpp}`, Lamina's suffix drafter: a trigram index with undo, so a conversation's next request re-indexes only what changed). `--spec-lookup N` (0: off), `--spec-lookup-max N`. | on, 16 / 7 |
+| The model's MTP block as the draft layer | The model's own MTP block, or an `mtp-*.gguf` beside the model file, is found without `--spec-type` (`--spec-auto`, `--no-spec-auto`). | on |
+| `--spec-min-p`: drafts continue while their **joint** probability under the draft layer stays at the floor | `--spec-draft-p-min` compares the product of the chain's probabilities (`--no-spec-draft-p-min-joint` for each token alone) | joint |
+| Presets by model kind: a dense model drafts up to 7 tokens at 0.3 (Qwen3.8-27B's preset), a MoE model up to 3 at 0.5 (Flash-Next's) | the same, unless `--spec-draft-n-max` / `--spec-draft-p-min` are given | on |
+| 8-bit KV cache (`--kv int8` / `q8_0`) | `q8_0` K and V where the model's head sizes are 64, 128 or 256; a context that cannot be created with it falls back to f16 | on |
+| Prompt chunks of 2,048+ tokens (`--prefill`) | `-ub 2048` | on |
+| Checkpoints thinned geometrically back from the end of the conversation, the first kept (`--prompt-cache 16`) | the server's context checkpoints: 16 a slot, and past that the one whose neighbours are closest for its age is dropped (instead of the oldest) | on |
+| Conversations parked in RAM, 16 GiB (`--conversation-cache-mib`) | `--cache-ram` 16 GiB, or a quarter of the RAM if that is less | on |
+| `--repeat-stop-tokens 256` | a reply that repeats one token 256 times ends as `length` (`--repeat-stop-tokens N`, 0: off) | on |
+| Experts in RAM, the free VRAM as a cache of the experts the conversation uses most | For a MoE model whose files do not fit beside a context: `--cpu-moe` and llama.cpp's MoE cache sized to the VRAM left once the context exists (not where `-ngl`, `-ot`, `--cpu-moe`, `--n-cpu-moe`, `--moe-cache-mib` or `--fit off` are given) | on |
+| Window kernels that decode each weight once for all of a verify window's tokens (`native_mma.cu`) | The few-column tensor-core MMQ of `ggml-cuda` (`mmq-few.cu`) gains **Q2_K** and **IQ3_XXS** decoders (it covered Q3_K..Q6_K, Q8_0, IQ3_S, IQ4_NL, IQ4_XS) | on (for 3+ / 5+ columns on NVIDIA Ampere and later) |
+
+## Measured
+
+RTX 5070 Ti (16 GB), greedy, 3 runs, 16K context, one request at a time; "before" is `--no-lamina-defaults`.
+Edit: a Python file returned with a function renamed; think: an explanation; code: a function written from a short request.
+
+| Model | | edit | think | code |
+| --- | --- | --- | --- | --- |
+| Qwen3.5-9B (MTP file, Q4) | before | 105 | 105 | 104 |
+| | after | 351 | 119 | 142 |
+| Qwen3.8-27B UD-Q2_K_XL (MTP block) | before | 60 | 60 | 60 |
+| | after | 230 | 98 | 135 |
+| Qwen3.8-27B GSQ-RCO IQ3_XXS (no MTP block) | before | 59 | 59 | 58 |
+| | after | 120 | 58 | 58 |
+| Qwen3.6-35B-A3B UD-Q2_K_XL (no MTP block, fits in VRAM) | before | 189 | 189 | 189 |
+| | after | 330 | 185 | 185 |
+| the same with 6.5 GB for it (`--fit-target 8000`), layers by `--fit` | before | 79 | 61 | 61 |
+| | after (MoE cache) | 140 | 106 | 107 |
+
+Without matches, prompt lookup costs nothing measurable; the 8-bit KV cache costs about 2% of a fast model's tokens/s at a
+short context and halves the cache. `ggml-cuda` kernel (4096 x 14336 product, microseconds, n = columns): Q2_K n=2..8
+36 -> 25 (n=4), 40 -> 25 (n=8); IQ3_XXS n=8 63 -> 36.
+
+The MTP + joint-probability chain, on Qwen3.8-27B UD-Q2_K_XL against llama.cpp's own MTP defaults (3 drafts): edit 134 -> 208
+(prompt lookup), code 123 -> 126, think 107 -> 101 (within a run's noise).
+
+## Not ported
+
+- **Lamina's engines.** The per-model CUDA engines (Flash-Next's hyper-connections and indexer, Hy4-flash, Inkling 2, the
+  Qwen3.6 path), their CUDA-graph windows with host-memory spin hand-offs, and the multi-GPU expert tiers with adaptive
+  swaps and a built-in routing profile: llama.cpp's graphs, scheduler and MoE cache (LRFU) do these jobs their own way.
+- **Lamina's CUDA kernels**, with the exception above. Most of them are llama.cpp's (`native_mmvq`, `mmvf`, `native_moe`,
+  the router, rope and norm kernels are transcriptions of ggml-cuda at a pinned commit), written for Flash-Next's geometry
+  (2,560 hidden, 512 experts / 10 used, head size 256, 12 query heads a KV head) and a bitwise contract; this fork's
+  `gated_delta_net.cu`, `fwht.cu`, backend sampling and few-column MMQ already do what Lamina's `fused_gdn`, `kv_q4`,
+  `sampler` and `native_mma` do, more generally. Gyro-L's TQP5/6/7 types are Agention's extension of the GGUF type ids.
+- The draft layer retrained on the engine's output, `--draft-vocab`, the sampled-draft pass chance (`draft_pass.hpp`, fitted
+  to Lamina's own sampler), per-layer-embedding reads from the SSD, RAM-arena placement, GPU clock locks and tier sleep,
+  two-stage prompts (`--prompt-split`), conversation parking on disk, the image encoder and Lamina's server extras
+  (MCP, image generation).
