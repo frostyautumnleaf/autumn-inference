@@ -1378,6 +1378,16 @@ void common_params_apply_lamina_defaults(common_params & params) {
         }
     }
 
+    // the profile of the experts' use, one per model file, in the cache directory: used when the MoE cache is
+    if (!params.arg_is_set("--moe-cache-profile") && params.moe_cache_profile.empty() && !params.model.path.empty()) {
+        std::error_code ec;
+        const std::filesystem::path dir = fs_get_cache_directory() / "moe-profiles";
+        std::filesystem::create_directories(dir, ec);
+        if (!ec) {
+            params.moe_cache_profile = (dir / (std::filesystem::path(params.model.path).filename().string() + ".bin")).string();
+        }
+    }
+
     // speculative decoding: the model's MTP block and prompt lookup
     common_speculative_apply_defaults(params);
 }
@@ -2091,6 +2101,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.moe_cache_tier      = params.moe_cache_tier;
+    cparams.moe_cache_profile   = params.moe_cache_profile.empty() ? nullptr : params.moe_cache_profile.c_str();
     cparams.mtp_head_vocab      = params.speculative.draft.head_vocab;
 
     return cparams;

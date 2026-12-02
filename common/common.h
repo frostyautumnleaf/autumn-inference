@@ -662,6 +662,7 @@ struct common_params {
 
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+    std::string moe_cache_profile;     // the experts' use per layer of earlier runs: seeds the MoE cache, rewritten with this run's (empty = none; default with the MoE cache: one per model file in the cache directory)
     float  moe_cache_tier      = 0.0f; // with several GPUs: share of each GPU's MoE cache for the tier it hosts (the misses of the previous GPU's cache are computed there, beside it)
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;

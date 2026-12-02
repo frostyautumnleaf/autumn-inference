@@ -2774,6 +2774,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
+        {"--moe-cache-profile"}, "FILE",
+        "the experts' use per layer of earlier runs (Lamina's --expert-profile-save): read to fill the MoE cache with the experts the model routes to most, instead of starting it empty, and rewritten with what this run counted (every ten minutes and at exit); none = no profile (default: one file per model in the cache directory)",
+        [](common_params & params, const std::string & value) {
+            params.moe_cache_profile = (value == "none" || value == "off") ? "" : value;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_PROFILE"));
+    add_opt(common_arg(
         {"--moe-cache-tier"}, "F",
         string_format("with several GPUs: the share of each GPU's MoE cache (0 to 0.9) for the tier it hosts. The misses that the cache of a GPU does not keep are computed in the same layer by the tier on the next GPU, from a cache of its own, beside it (Lamina's expert tiers); 0 = no tier (default: %.2f, with the MoE cache on 2 or more GPUs 0.5)", (double) params.moe_cache_tier),
         [](common_params & params, const std::string & value) {

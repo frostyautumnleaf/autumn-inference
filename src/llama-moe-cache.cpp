@@ -1,5 +1,9 @@
 #include "llama-moe-cache.h"
 
+#include <tuple>
+#include <cstring>
+#include <cstdio>
+
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
@@ -415,6 +419,17 @@ struct llama_moe_cache::impl {
     std::vector<uint8_t> tier_mask;
     std::vector<uint8_t> tier_done;
 
+    // The profile (Lamina's expert profile, --expert-profile-save): the share of each layer's routing that each expert got in the runs before, read when
+    // the cache is made, to fill it with the experts the conversation is likely to use (the cache starts empty otherwise), and written again with what
+    // this run counted
+    std::string        profile_path;
+    int32_t            profile_n_expert = 0;
+    std::vector<float> prior;       // [n_layer*n_expert] per layer sums to 1, empty if there is no profile
+    std::vector<float> run_counts;  // [n_layer*n_expert] selections of this run
+    int64_t            n_run        = 0;
+    int64_t            t_saved_us   = 0;
+    int64_t            n_run_saved  = 0;
+
     std::vector<int32_t> ids;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
@@ -434,7 +449,7 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, float tier) :
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, float tier, const char * profile) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
@@ -900,6 +915,16 @@ struct llama_moe_cache::impl {
             }
         }
         log_tiers();
+
+        if (profile != nullptr && profile[0] != '\0' && !groups.empty()) {
+            profile_path     = profile;
+            profile_n_expert = groups.front().ref[0]->ne[2];
+            run_counts.assign((size_t) layers.size()*profile_n_expert, 0.0f);
+            t_saved_us = ggml_time_us();
+            if (!no_alloc && read_profile()) {
+                seed();
+            }
+        }
     }
 
     void log_tiers() const {
@@ -953,7 +978,135 @@ struct llama_moe_cache::impl {
         fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
     }
 
+    // profile file, little endian: "MCP1", u32 n_layer, u32 n_expert, u32 n_expert_used, then n_layer*n_expert f32
+    bool read_profile() {
+        FILE * f = fopen(profile_path.c_str(), "rb");
+        if (f == nullptr) {
+            return false;
+        }
+        char magic[4];
+        uint32_t hdr[3];
+        bool ok = fread(magic, 1, 4, f) == 4 && memcmp(magic, "MCP1", 4) == 0 && fread(hdr, sizeof(uint32_t), 3, f) == 3 &&
+                  hdr[0] == layers.size() && hdr[1] == (uint32_t) profile_n_expert && hdr[2] == (uint32_t) n_expert_used;
+        if (ok) {
+            prior.resize((size_t) layers.size()*profile_n_expert);
+            ok = fread(prior.data(), sizeof(float), prior.size(), f) == prior.size();
+        }
+        fclose(f);
+        if (!ok) {
+            prior.clear();
+            LLAMA_LOG_WARN("%s: the MoE cache profile %s is for another model, not used\n", __func__, profile_path.c_str());
+        }
+        return ok;
+    }
+
+    // what this run counted, blended with the profile it started from, per layer: 1/2 each
+    void write_profile() {
+        if (profile_path.empty() || run_counts.empty() || n_run < 1000 || n_run == n_run_saved) {
+            return;
+        }
+        const size_t n_layer = layers.size();
+        std::vector<float> out((size_t) n_layer*profile_n_expert, 0.0f);
+        for (size_t il = 0; il < n_layer; ++il) {
+            const float * run = run_counts.data() + il*profile_n_expert;
+            double sum = 0.0;
+            for (int32_t e = 0; e < profile_n_expert; ++e) {
+                sum += run[e];
+            }
+            for (int32_t e = 0; e < profile_n_expert; ++e) {
+                const float p_run   = sum > 0.0 ? (float) (run[e]/sum) : 0.0f;
+                const float p_prior = prior.empty() ? p_run : prior[il*profile_n_expert + e];
+                out[il*profile_n_expert + e] = sum > 0.0 ? (prior.empty() ? p_run : 0.5f*p_prior + 0.5f*p_run) : p_prior;
+            }
+        }
+        const std::string tmp = profile_path + ".tmp";
+        FILE * f = fopen(tmp.c_str(), "wb");
+        if (f == nullptr) {
+            return;
+        }
+        const uint32_t hdr[3] = { (uint32_t) n_layer, (uint32_t) profile_n_expert, (uint32_t) n_expert_used };
+        bool ok = fwrite("MCP1", 1, 4, f) == 4 && fwrite(hdr, sizeof(uint32_t), 3, f) == 3 && fwrite(out.data(), sizeof(float), out.size(), f) == out.size();
+        ok = (fclose(f) == 0) && ok;
+        if (ok && std::rename(tmp.c_str(), profile_path.c_str()) == 0) {
+            n_run_saved = n_run;
+            t_saved_us  = ggml_time_us();
+            LLAMA_LOG_INFO("%s: the MoE cache profile is written to %s (%lld expert selections counted)\n", __func__, profile_path.c_str(), (long long) n_run);
+        } else {
+            std::remove(tmp.c_str());
+        }
+    }
+
+    // Fill a group's slots with the experts of its layers the profile ranks first (the rest stay free for the conversation): the cache starts with the
+    // experts the model routes to most. `from` is the first entry of the ranking the group takes, the next group's start is returned.
+    size_t seed_group(group & g, const std::vector<std::tuple<float, int32_t, int32_t>> & ranked, size_t from, bool tier_group) {
+        const int32_t n_fill = g.n_slots - g.n_slots/8;
+        if (n_fill <= 0 || from >= ranked.size()) {
+            return from;
+        }
+        ggml_backend_t backend = devices[g.id].backend;
+        const float p_max = std::get<0>(ranked.front());
+        size_t pos = from;
+        int32_t n = 0;
+        for (; pos < ranked.size() && n < n_fill; ++pos, ++n) {
+            const int32_t il = std::get<1>(ranked[pos]);
+            const int32_t e  = std::get<2>(ranked[pos]);
+            layer & l = layers[il];
+            const int32_t s   = g.lru.n_filled;
+            const int32_t key = g.lru.make_key(il, e);
+            g.lru.crf[key]      = 1.0f + 2.0f*std::get<0>(ranked[pos])/p_max; // a class or two above the experts the conversation touches once
+            g.lru.last_use[key] = g.lru.clock[il];
+            g.lru.key_of[s]     = key;
+            g.lru.slot_map[il][e] = s;
+            g.lru.n_filled++;
+            g.lru.move(s, g.lru.class_of(key));
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                ggml_backend_tensor_set(g.banks[ip], (const uint8_t *) w->data + (size_t) e*w->nb[2], (size_t) s*w->nb[2], w->nb[2]);
+                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                    if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                        const int64_t rows = g.scale_rows[ip][k];
+                        ggml_backend_tensor_set(scale_bank, l.scales[ip][k].data() + e*rows, (size_t) s*rows*sizeof(float), rows*sizeof(float));
+                    }
+                }
+            }
+        }
+        GGML_UNUSED(backend);
+        GGML_UNUSED(tier_group);
+        LLAMA_LOG_INFO("%s: %s MoE cache%s: %d slots of %d filled with the experts of the profile\n", __func__,
+            ggml_backend_buft_name(devices[g.id].buft), tier_group ? " tier" : "", n, g.n_slots);
+        return pos;
+    }
+
+    void seed() {
+        if (prior.empty()) {
+            return;
+        }
+        for (group & g : groups) {
+            if (g.n_slots == 0) {
+                continue;
+            }
+            std::vector<std::tuple<float, int32_t, int32_t>> ranked;
+            for (int32_t il : g.layers) {
+                for (int32_t e = 0; e < profile_n_expert; ++e) {
+                    const float p = prior[(size_t) il*profile_n_expert + e];
+                    if (p > 0.0f) {
+                        ranked.emplace_back(p, il, e);
+                    }
+                }
+            }
+            std::sort(ranked.begin(), ranked.end(), [](const auto & a, const auto & b) {
+                return std::get<0>(a) != std::get<0>(b) ? std::get<0>(a) > std::get<0>(b) : std::get<1>(a) != std::get<1>(b) ? std::get<1>(a) < std::get<1>(b) : std::get<2>(a) < std::get<2>(b);
+            });
+            const size_t next = seed_group(g, ranked, 0, false);
+            if (g.tier >= 0) {
+                // the tier holds the next experts in line
+                seed_group(tgroups[g.tier], ranked, next, true);
+            }
+        }
+    }
+
     ~impl() {
+        write_profile();
         log_stats();
         if (trace != nullptr) {
             fclose(trace);
@@ -1123,6 +1276,19 @@ struct llama_moe_cache::impl {
             write_trace(il, n_used);
         }
 
+        // the selections of this run, for the profile
+        if (!run_counts.empty()) {
+            float * run = run_counts.data() + (size_t) il*profile_n_expert;
+            for (int32_t e : ids) {
+                run[e] += 1.0f;
+            }
+            n_run += (int64_t) ids.size();
+            if (ggml_time_us() - t_saved_us > 600LL*1000*1000) { // every ten minutes
+                write_profile();
+                t_saved_us = ggml_time_us();
+            }
+        }
+
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
         const uint32_t share_q = (has_cpu || has_tier) && g.lru.n_filled == g.lru.n_slots ? (has_tier ? tier_share_q : cpu_share_q) : 0;
         auto n_cpu = [&](size_t n_miss) {
@@ -1265,8 +1431,8 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, float tier) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, tier)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, float tier, const char * profile) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, tier, profile)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
