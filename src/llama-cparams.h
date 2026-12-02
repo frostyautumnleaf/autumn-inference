@@ -57,6 +57,7 @@ struct llama_cparams {
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
+    float  moe_cache_tier;
 
     uint32_t mtp_head_vocab;
 

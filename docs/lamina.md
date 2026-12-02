@@ -25,6 +25,7 @@ a whole into llama.cpp; this is the part that can, and what was left out is list
 | Conversations parked on disk (`--conversation-spill-dir`) | `--cache-disk-dir DIR`, `--cache-disk-mib N`: a prompt-cache state the RAM limit evicts goes to a file (text prompts) and is read back when a request continues it | off, as in Lamina |
 | GPU clock locks (a card's `clocks=MIN-MAX/MEM`, `--clocks-hold`) | `--gpu-clocks MIN-MAX[/MEM]`, `--gpu-clocks-device N`, `--gpu-clocks-hold S`: locked through NVML while the server works, released S seconds after the last request. Needs root | off, as in Lamina |
 | Two-stage prompts (`--prompt-split`): while one GPU runs a chunk's later layers, the other runs the next chunk's first | With 2+ GPUs and `-sm layer` (the default): prompt batches of 4 micro-batches (`-b` = 4 x `-ub`), which turns on llama.cpp's pipeline parallelism, so every GPU works on a different micro-batch at once. **Written without a second GPU to run it on; not measured** | on with 2+ GPUs |
+| Multi-GPU expert tiers (the main GPU holds the hottest experts, the tiers the next, all compute in the same layer) | **`--moe-cache-tier F`** (with the MoE cache on 2+ GPUs, default 0.5; 0: off): each GPU gives the share F of its cache budget to the *tier* of the previous GPU's layers. The misses that a full cache would not keep (the lowest CRF ones, half of them) are computed in the same layer, beside it, by the tier on the next GPU from a cache of its own (own LRFU, own slot map, filled from the host experts over its own link), and added to the main cache's output. Decode and verify windows only (up to 64 selected experts); layers with expert biases and large batches use the main cache alone. `LLAMA_MOE_CACHE_TIER_SELF=1` puts the tier on the GPU of its cache (a test mode: perplexity on Qwen3.6-35B-A3B with and without the tier is identical, 87.7042, with 7,463 misses sent to the tier and 2,381 tier hits). **The cross-GPU scheduling was not run: it needs 2+ GPUs; the speed is unknown** | on with 2+ GPUs and the MoE cache |
 | The MoE cache over several GPUs | The auto MoE cache takes the free VRAM of all GPUs (split like the layers, as llama.cpp's cache is) and tries smaller sizes if a GPU cannot hold its share | on |
 | Window kernels that decode each weight once for all of a verify window's tokens (`native_mma.cu`) | The few-column tensor-core MMQ of `ggml-cuda` (`mmq-few.cu`) gains **Q2_K** and **IQ3_XXS** decoders (it covered Q3_K..Q6_K, Q8_0, IQ3_S, IQ4_NL, IQ4_XS) | on (for 3+ / 5+ columns on NVIDIA Ampere and later) |
 
@@ -125,12 +126,10 @@ not been tried here.
 
 - **Lamina's engines inside llama.cpp's graphs.** They are built beside it instead (above): the per-model CUDA engines with their
   CUDA-graph windows and host-memory spin hand-offs cannot be merged into llama.cpp's graphs and scheduler.
-- **Multi-GPU expert tiers.** Lamina's tiers hold the experts after the main GPU's in line and compute them *in the same
-  layer*, in parallel with the main GPU and the CPU. llama.cpp's MoE cache puts each layer's cache on the GPU that owns the
-  layer (and adapts to the routing there), and its scheduler would have to split one MUL_MAT_ID over several GPUs to do the
-  rest; that scheduler change is not made, and it could not be tried on the single GPU of the development PC. For a model that
-  needs more than one GPU, `-sm tensor` (experimental) is the nearest thing llama.cpp has. `scripts/lamina-multigpu-bench.sh`
-  runs the defaults, `--no-lamina-defaults`, `-sm tensor` and a run without the prompt pipeline on one model and prints the speeds.
+- **Multi-GPU expert tiers: the CPU-pool part and the prompt stages.** llama.cpp's MoE cache now has a GPU tier (above), but not Lamina's third
+  compute site beside the GPUs (the CPU pool computing the experts no GPU holds *in the same layer as the GPUs*: llama.cpp's cache has its own `--moe-cache-cpu-share` for
+  that, which the tier replaces in a graph that has one) or tiers of more than one GPU per layer (here one tier, on the next GPU); the
+  profile-ranked fill (Lamina's built-in expert profile) and adaptive swaps by decayed counts are the cache's own LRFU.
 - **The retrained draft layer.** It is a trained model file (Flash-Next's MTP layer), not code; llama.cpp has no graph for that
   model. The MTP blocks of Qwen3.5 / 3.6 / 3.8 files are used as they are.
 - **Gyro-L's TQP5/6/7 types.** They are Agention's extension of the GGUF type ids (147-149), with a trellis codebook and

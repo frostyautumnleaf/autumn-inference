@@ -1332,6 +1332,11 @@ void common_params_apply_lamina_defaults(common_params & params) {
         if (n_gpu >= 2 && params.split_mode == LLAMA_SPLIT_MODE_LAYER && params.n_gpu_layers != 0 &&
             !params.arg_is_set("-b") && !params.arg_is_set("--batch-size")) {
             params.n_batch = std::max<int32_t>(params.n_batch, 4*params.n_ubatch);
+            // the MoE cache's tier (Lamina's expert tiers): each GPU hosts the tier of the previous one's cache, which computes the misses the
+            // cache leaves out beside it
+            if (!params.arg_is_set("--moe-cache-tier")) {
+                params.moe_cache_tier = 0.5f;
+            }
             COM_INF("%d GPUs: prompt batches of %d tokens, in micro-batches of %d that the GPUs work on in turn\n", n_gpu, (int) params.n_batch, (int) params.n_ubatch);
         }
     }
@@ -2085,6 +2090,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_tier      = params.moe_cache_tier;
     cparams.mtp_head_vocab      = params.speculative.draft.head_vocab;
 
     return cparams;

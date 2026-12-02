@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Compares the multi-GPU settings of this fork on one model, with llama-bench-style numbers from llama-server's own timings.
 #   scripts/lamina-multigpu-bench.sh build/bin/llama-server MODEL.gguf [extra llama-server args]
-# Runs: defaults | --no-lamina-defaults | -sm tensor (experimental) | -b 2048 (no prompt pipeline), prints prompt and generation tokens/s.
+# Runs: defaults | --no-lamina-defaults | -b 2048 (no prompt pipeline) | -sm tensor (experimental) | --moe-cache-tier 0 (no expert tier), prints prompt and generation tokens/s.
+# For the expert tier give a MoE model that does not fit the GPUs, with --cpu-moe --moe-cache-mib N, or let the server place it (see docs/lamina.md).
 set -u
 BIN=${1:?llama-server binary}; MODEL=${2:?model}; shift 2
 EXTRA=("$@")
@@ -32,3 +33,4 @@ run defaults
 run no-lamina --no-lamina-defaults
 run no-pipeline -b 2048
 run tensor -sm tensor
+run no-tier --moe-cache-tier 0   # with the MoE cache on 2+ GPUs: the cache alone, without the tier

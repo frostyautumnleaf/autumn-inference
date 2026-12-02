@@ -2774,6 +2774,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
+        {"--moe-cache-tier"}, "F",
+        string_format("with several GPUs: the share of each GPU's MoE cache (0 to 0.9) for the tier it hosts. The misses that the cache of a GPU does not keep are computed in the same layer by the tier on the next GPU, from a cache of its own, beside it (Lamina's expert tiers); 0 = no tier (default: %.2f, with the MoE cache on 2 or more GPUs 0.5)", (double) params.moe_cache_tier),
+        [](common_params & params, const std::string & value) {
+            const float tier = std::stof(value);
+            if (tier < 0.0f || tier > 0.9f) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cache_tier = tier;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_TIER"));
+    add_opt(common_arg(
         {"--moe-cache-cpu-share"}, "F",
         string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
         [](common_params & params, const std::string & value) {
