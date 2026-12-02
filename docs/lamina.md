@@ -85,7 +85,7 @@ to `--draft-vocab`, `--spec-type none` to `--drafts-per-step 0`, `--sleep-idle-s
 `--no-vision-gpu`, `--image-min/max-tokens` to `--vision-min/max-tokens`, `--log-file` to `--log`, and the ones named alike
 (`-m`, `--host`, `--port`, `--api-key`, `--mmproj`, `--temp`, `--top-p`, `--top-k`, `--min-p`, the penalties, `--lora`,
 `--lora-scaled`, `--chat-template-file`, `--offline`, `--cors-origins`, `--no-warmup`, `--repeat-stop-tokens`). **Flash-Next.** Qwen3.8-Flash-Next's engine (`qwen4exp`) has other options than the Qwen3.6 / 3.8-27B one: `--spec-draft-n-max N` becomes `--spec N+1`
-(2 to 8), `-ctk q8_0` becomes `--kv int8`, and `--draft-vocab`, `-np` and `--lora*`, which only the other engine has, are dropped. (Its first
+(2 to 8), the KV cache pair becomes `--kv`: `f16`/`f16` fp16, `q8_0`/`q8_0` int8, `-ctk q8_0 -ctv q4_0` k8v4, `q4_0`/`q4_0` q4_0 (other pairs, such as bf16, are dropped and Lamina's fp16 stays), and `--draft-vocab`, `-np` and `--lora*`, which only the other engine has, are dropped. (Its first
 start through this launcher failed with `lamina: unknown argument: --drafts-per-step`.)
 
 **GPUs.** `--device` / `-dev` (with `--main-gpu`, the index in that list) becomes one `--gpu <PCI bus id>` for each card, the main one first

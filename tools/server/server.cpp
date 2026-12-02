@@ -974,8 +974,9 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
     };
 
     std::vector<std::string> args = { exe };
-    bool has_model = false, has_host = false, has_port = false, has_keys = false, has_kv = false;
+    bool has_model = false, has_host = false, has_port = false, has_keys = false;
     std::string n_threads, n_threads_batch; // -t, -tb
+    std::string type_k, type_v;             // -ctk, -ctv
 
     for (int i = 1; argv[i] != nullptr; ++i) {
         std::string a = argv[i];
@@ -1034,11 +1035,7 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
         if (a == "-ctk" || a == "--cache-type-k" || a == "-ctv" || a == "--cache-type-v") {
             const auto v = value(1);
             const std::string t = v.empty() ? "" : v[0];
-            if ((t == "f16" || t == "q8_0") && !has_kv) { // Lamina's KV cache is f16 or q8_0
-                args.push_back("--kv");
-                args.push_back(t == "q8_0" ? "q8_0" : "fp16");
-                has_kv = true;
-            }
+            (a == "-ctk" || a == "--cache-type-k" ? type_k : type_v) = t;
         } else if (a == "-t" || a == "--threads") {
             const auto v = value(1);
             n_threads = v.empty() ? "" : v[0];
@@ -1080,10 +1077,6 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
                 }
                 ++i;
             } else if (a == "--draft-vocab" || a == "--parallel" || a == "--lora" || a == "--lora-scaled") {
-                ++i;
-            } else if (a == "--kv" && v == "q8_0") {
-                out.push_back("--kv");
-                out.push_back("int8");
                 ++i;
             } else {
                 out.push_back(a);
@@ -1170,6 +1163,28 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
                 }
                 SRV_INF("the engine is limited to %d CPUs: %s\n", n_cpus, list.c_str());
             }
+        }
+    }
+
+    // The KV cache: Lamina's --kv names a format for both. f16, and q8_0 (Flash-Next: int8); Flash-Next also has 8-bit keys with 4-bit values
+    // (k8v4: -ctk q8_0 -ctv q4_0) and 4 bits (q4_0). One of -ctk and -ctv alone is taken for both; a pair with no format is dropped.
+    {
+        std::string k = type_k.empty() ? type_v : type_k;
+        std::string v = type_v.empty() ? type_k : type_v;
+        const bool flash = arch == "qwen4exp";
+        std::string kv;
+        if (k == "f16" && v == "f16") {
+            kv = "fp16";
+        } else if (k == "q8_0" && v == "q8_0") {
+            kv = flash ? "int8" : "q8_0";
+        } else if (flash && k == "q8_0" && v == "q4_0") {
+            kv = "k8v4";
+        } else if (flash && k == "q4_0" && v == "q4_0") {
+            kv = "q4_0";
+        }
+        if (!kv.empty()) {
+            args.push_back("--kv");
+            args.push_back(kv);
         }
     }
 
