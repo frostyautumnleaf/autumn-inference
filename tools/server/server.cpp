@@ -1058,6 +1058,34 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
         // placement over the GPUs, the logging, the flash attention): dropped, its value is skipped by the loop
     }
 
+    // Qwen3.8-Flash-Next's engine (qwen4exp) has other options than Qwen3.6's and Qwen3.8-27B's (docs/PARAMETERS.md of Lamina): a step of
+    // up to T tokens (--spec T) for the drafts a step has (--drafts-per-step N: T = N + 1, 2 to 8), an 8-bit KV cache named int8; it has
+    // no batch slots, LoRA adapters or draft vocabulary, whose options go
+    if (arch == "qwen4exp") {
+        std::vector<std::string> out;
+        for (size_t i = 0; i < args.size(); ++i) {
+            const std::string & a = args[i];
+            const std::string v = i + 1 < args.size() ? args[i + 1] : "";
+            if (a == "--drafts-per-step") {
+                const int t = std::atoi(v.c_str()) + 1;
+                if (t >= 2 && t <= 8) {
+                    out.push_back("--spec");
+                    out.push_back(std::to_string(t));
+                }
+                ++i;
+            } else if (a == "--draft-vocab" || a == "--parallel" || a == "--lora" || a == "--lora-scaled") {
+                ++i;
+            } else if (a == "--kv" && v == "q8_0") {
+                out.push_back("--kv");
+                out.push_back("int8");
+                ++i;
+            } else {
+                out.push_back(a);
+            }
+        }
+        args = std::move(out);
+    }
+
     // the CPU threads: Lamina's CPU workers (the experts the GPUs do not hold) are its pool; -t, else -tb, is their number
     {
         const std::string & n = !n_threads.empty() ? n_threads : n_threads_batch;

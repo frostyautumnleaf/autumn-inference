@@ -84,7 +84,11 @@ model is not downloaded yet when the choice is made: download it first, or use `
 to `--draft-vocab`, `--spec-type none` to `--drafts-per-step 0`, `--sleep-idle-seconds` to `--idle-unload-s`, `--no-mmproj-offload` to
 `--no-vision-gpu`, `--image-min/max-tokens` to `--vision-min/max-tokens`, `--log-file` to `--log`, and the ones named alike
 (`-m`, `--host`, `--port`, `--api-key`, `--mmproj`, `--temp`, `--top-p`, `--top-k`, `--min-p`, the penalties, `--lora`,
-`--lora-scaled`, `--chat-template-file`, `--offline`, `--cors-origins`, `--no-warmup`, `--repeat-stop-tokens`). **CPUs.** `--cpu-range`, `--cpu-mask` (and their `-batch` forms) limit the whole process to those CPUs before `llama-server` is replaced
+`--lora-scaled`, `--chat-template-file`, `--offline`, `--cors-origins`, `--no-warmup`, `--repeat-stop-tokens`). **Flash-Next.** Qwen3.8-Flash-Next's engine (`qwen4exp`) has other options than the Qwen3.6 / 3.8-27B one: `--spec-draft-n-max N` becomes `--spec N+1`
+(2 to 8), `-ctk q8_0` becomes `--kv int8`, and `--draft-vocab`, `-np` and `--lora*`, which only the other engine has, are dropped. (Its first
+start through this launcher failed with `lamina: unknown argument: --drafts-per-step`.)
+
+**CPUs.** `--cpu-range`, `--cpu-mask` (and their `-batch` forms) limit the whole process to those CPUs before `llama-server` is replaced
 by `lamina-server` (`sched_setaffinity` on Linux, `SetProcessAffinityMask` on Windows, the first 64 CPUs); every thread of the engine
 inherits the limit, Lamina's CPU pool takes its cores from the CPUs its process may run on, and its other threads (the host's, the CUDA
 driver's, the auxiliary ones) stay in the set, so no other CPU is touched. If the limit cannot be set the start stops (`error: cannot
