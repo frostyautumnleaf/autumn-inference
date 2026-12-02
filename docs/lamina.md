@@ -96,7 +96,11 @@ reads the same fields from `lamina-server`'s `/v1/chat/completions`: every strea
 `timings` (`cache_n`, `prompt_n`, `prompt_ms`, `prompt_per_token_ms`, `prompt_per_second`, `predicted_n`, `predicted_ms`, `predicted_per_token_ms`,
 `predicted_per_second`) as they stand at that point, the progress chunks while the prompt is read carry `prompt_progress` (`total`, `cache`,
 `processed`, `time_ms`) and `timings` too, and the last chunk has the request's own `timings` beside `usage`. Without `timings_per_token` only the
-last chunk has them, as in llama.cpp. Two differences: the progress chunks come at the engine's own beat while the prompt is read, not once per
+last chunk has them, as in llama.cpp. The stream is shaped as llama.cpp's is for a client like Autumn Natter (`stream_options.include_usage`, `return_progress`, `timings_per_token`): the first chunk has
+`prompt_progress` at once (`total` the prompt's tokens, `cache`, `processed`, `time_ms` 0), the progress chunks follow as the engine reads, their `timings` count what has
+been read so far (`prompt_n` is `processed - cache`, not the whole prompt), every text chunk has the live `timings`, and with `include_usage` the finish chunk is followed by a
+chunk with `"choices": []`, the `usage` and the request's `timings`. All the numbers in these objects are integers where llama.cpp's are (`total`, `cache`, `processed`, `time_ms`,
+`prompt_n`, `cache_n`, `predicted_n`) and floats in the `*_per_second` fields. Two differences: the progress chunks come at the engine's own beat while the prompt is read, not once per
 micro-batch, and with `--parallel` (batch slots) the per-chunk timings are left out (the engine's status is one global line there).
 
 **Flash-Next.** Qwen3.8-Flash-Next's engine (`qwen4exp`) has other options than the Qwen3.6 / 3.8-27B one: `--spec-draft-n-max N` becomes `--spec N+1`

@@ -387,7 +387,7 @@ public:
         std::string content, reasoning;
         json usage, timings;
         if (api == "openai") {
-            const json& d = item["choices"][0]["delta"];
+            const json d = item["choices"].is_array() && !item["choices"].empty() ? item["choices"][0]["delta"] : json::object();
             content = jstr(d, "content");
             reasoning = jstr(d, "reasoning_content");
             usage = jget(item, "usage");

@@ -52,7 +52,9 @@ json live_timings(Service& svc, size_t prompt_tokens) {
     const bool generating = jget(s, "first_token").is_number();
     const int64_t gen = jget(s, "generated").is_number() ? s["generated"].get<int64_t>() : 0;
     const int64_t cache_n = std::min<int64_t>(pr.reused, (int64_t) prompt_tokens);
-    const int64_t prompt_n = std::max<int64_t>(0, (int64_t) prompt_tokens - cache_n);
+    // llama.cpp's prompt_n is the tokens processed so far: the whole prompt once the first token is out, what is read until then
+    const int64_t read_n = generating ? (int64_t) prompt_tokens : (pr.read ? pr.read->first : 0);
+    const int64_t prompt_n = std::max<int64_t>(0, std::min<int64_t>(read_n, (int64_t) prompt_tokens) - cache_n);
     const double prompt_ms = generating ? (pr.ms > 0 ? pr.ms : (s["first_token"].get<double>() - t_start) * 1000.0) : (now - t_start) * 1000.0;
     const double gen_ms = generating ? (now - s["first_token"].get<double>()) * 1000.0 : 0.0;
     auto per_second = [](double n, double ms) { return n > 0 && ms > 0 ? json(py_round(n / (ms / 1000.0), 1)) : json(nullptr); };
@@ -78,6 +80,8 @@ void openai_chunks(Service& svc, const json& req, const std::vector<int32_t>& id
     const bool want_progress = truthy(jget(req, "return_progress"));
     // ... and "timings_per_token": the speed so far in every chunk (the final chunk's timings are the request's own)
     const bool want_timings = truthy(jget(req, "timings_per_token"));
+    // stream_options.include_usage: the usage (and the request's timings) in a last chunk of its own with no choices, as llama.cpp sends it
+    const bool usage_chunk = truthy(jget(req, "stream")) && truthy(jget(jget(req, "stream_options"), "include_usage"));
     auto chunk = [&](json delta, const json& finish = nullptr) {
         return json{{"id", cid}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", model},
                     {"choices", json::array({{{"index", 0}, {"delta", std::move(delta)}, {"finish_reason", finish}}})}};
@@ -92,7 +96,11 @@ void openai_chunks(Service& svc, const json& req, const std::vector<int32_t>& id
         return c;
     };
     {
-        const json first = chunk({{"role", "assistant"}, {"content", ""}});
+        json first = chunk({{"role", "assistant"}, {"content", ""}});
+        if (want_progress) {
+            // llama.cpp's first chunk says at once how long the prompt is (the engine tells what it reuses as it starts)
+            first["prompt_progress"] = {{"total", (int64_t) ids.size()}, {"cache", 0}, {"processed", 0}, {"time_ms", 0}};
+        }
         if (!out(&first)) return;
     }
     int64_t calls = 0;
@@ -160,6 +168,17 @@ void openai_chunks(Service& svc, const json& req, const std::vector<int32_t>& id
         // cached_tokens: the part of the prompt the conversation cache already held (OpenAI's field)
         last["usage"] = {{"prompt_tokens", pt}, {"completion_tokens", ct}, {"total_tokens", pt + ct},
                          {"prompt_tokens_details", {{"cached_tokens", truthy(jget(x, "reused")) ? x["reused"] : json(0)}}}};
+        if (usage_chunk) {
+            // llama.cpp: the finish chunk, then a chunk of the usage and the timings with an empty "choices"
+            last.erase("usage");
+            if (!out(&last)) return false;
+            json tail = {{"id", cid}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", model},
+                         {"choices", json::array()},
+                         {"usage", {{"prompt_tokens", pt}, {"completion_tokens", ct}, {"total_tokens", pt + ct},
+                                    {"prompt_tokens_details", {{"cached_tokens", truthy(jget(x, "reused")) ? x["reused"] : json(0)}}}}}};
+            if (truthy(jget(x, "timings"))) tail["timings"] = x["timings"];
+            return out(&tail);
+        }
         if (truthy(jget(x, "timings"))) last["timings"] = x["timings"];   // llama.cpp's field: the speed its clients show
         return out(&last);
     };
@@ -172,8 +191,12 @@ json openai_collect(const std::vector<json>& chunks) {
     std::map<int64_t, json> by_index;
     json mcp = json::array();
     const json* last = nullptr;
+    json usage_seen = nullptr, timings_seen = nullptr;   // of the last chunk that has them (llama.cpp's last chunk has no choices)
     for (const json& c : chunks) {
         if (truthy(jget(c, "lamina_mcp"))) mcp.push_back(c["lamina_mcp"]);
+        if (truthy(jget(c, "usage"))) usage_seen = c["usage"];
+        if (truthy(jget(c, "timings"))) timings_seen = c["timings"];
+        if (!c["choices"].is_array() || c["choices"].empty()) continue;
         const json& d = c["choices"][0]["delta"];
         if (jget(d, "content").is_string()) content += d["content"].get<std::string>();
         if (jget(d, "reasoning_content").is_string()) reasoning += d["reasoning_content"].get<std::string>();
@@ -203,8 +226,8 @@ json openai_collect(const std::vector<json>& chunks) {
     json result = {{"id", (*last)["id"]}, {"object", "chat.completion"}, {"created", (*last)["created"]},
                    {"model", (*last)["model"]},
                    {"choices", json::array({{{"index", 0}, {"message", msg}, {"finish_reason", (*last)["choices"][0]["finish_reason"]}}})},
-                   {"usage", jget(*last, "usage")}};
-    if (truthy(jget(*last, "timings"))) result["timings"] = (*last)["timings"];
+                   {"usage", usage_seen}};
+    if (truthy(timings_seen)) result["timings"] = timings_seen;
     return result;
 }
 
