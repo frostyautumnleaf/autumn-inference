@@ -915,9 +915,9 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
 
     const std::string & model = params.model.path;
     const std::string arch = model.empty() ? "" : server_model_arch(model);
-    if (arch != "qwen35" && arch != "qwen35moe") {
+    if (arch != "qwen35" && arch != "qwen35moe" && arch != "qwen4exp") { // Qwen3.5 / 3.6 / 3.8, and Qwen3.8-Flash-Next
         if (forced) {
-            SRV_ERR("--engine lamina: '%s' is not a Qwen3.5 / 3.6 / 3.8 model file (architecture '%s'; a -hf model must be downloaded first)\n", model.c_str(), arch.c_str());
+            SRV_ERR("--engine lamina: '%s' is not a Qwen3.5 / 3.6 / 3.8 / Flash-Next model file (architecture '%s'; a -hf model must be downloaded first)\n", model.c_str(), arch.c_str());
             exit(1);
         }
         return;
