@@ -21,6 +21,7 @@
 #include <exception>
 #include <filesystem>
 #include <mutex>
+#include <set>
 #include <signal.h>
 #include <thread> // for std::thread::hardware_concurrency
 #include <unordered_map>
@@ -929,6 +930,25 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
         params.arg_is_set("--n-cpu-moe") || params.arg_is_set("--override-tensor") || params.arg_is_set("-ot");
     if (llama_only && !forced) {
         return;
+    }
+
+    // an option of llama.cpp that Lamina's engine does not have is an error, worded as llama.cpp words an invalid argument
+    // (what is passed on is below; the rest would be dropped without a word)
+    static const std::set<std::string> supported = {
+        "-m", "--model", "--host", "--port", "--api-key", "--mmproj", "-np", "--parallel", "-c", "--ctx-size",
+        "-ctk", "--cache-type-k", "-ctv", "--cache-type-v", "-ub", "--ubatch-size", "--temp", "--temperature",
+        "--engine", "--lamina-server", "--lamina-defaults", "--no-lamina-defaults",
+    };
+    for (int i = 1; argv[i] != nullptr; ++i) {
+        std::string a = argv[i];
+        if (a.compare(0, 2, "--") == 0) {
+            std::replace(a.begin(), a.end(), '_', '-');
+        }
+        if (a.size() > 1 && a[0] == '-' && params.arg_is_set(a) && !supported.count(a)) {
+            fprintf(stderr, "error: invalid argument: %s\n", a.c_str());
+            fprintf(stderr, "(Lamina's engine serves this model: it does not have this option of llama.cpp; --engine llama serves it with llama.cpp's engine)\n");
+            exit(1);
+        }
     }
 
     std::vector<std::string> args = { exe, "-m", model, "--host", params.hostnames.empty() ? "127.0.0.1" : params.hostnames.front(),
