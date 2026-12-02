@@ -36,6 +36,38 @@ json prompt_progress(Service& svc) {
     return {{"total", total}, {"cache", pr.reused}, {"processed", read}, {"time_ms", (int64_t) pr.ms}};
 }
 
+// llama.cpp's `timings`, of the request that runs now, as they stand: with "timings_per_token" every streamed chunk carries them
+// (the client shows the speed while it generates). The prompt's time is the engine's, the generation's runs from the first token.
+json live_timings(Service& svc, size_t prompt_tokens) {
+    if (svc.engine->batch() > 0) return nullptr;   // --batch: the status line is one global request's
+    json s;
+    {
+        std::lock_guard<std::mutex> lk(svc.status_mu);
+        s = svc.status;
+    }
+    if (!truthy(jget(s, "busy")) || !jget(s, "started").is_number()) return nullptr;
+    const Engine::Progress pr = svc.engine->progress();
+    const double now = now_s();
+    const double t_start = s["started"].get<double>();
+    const bool generating = jget(s, "first_token").is_number();
+    const int64_t gen = jget(s, "generated").is_number() ? s["generated"].get<int64_t>() : 0;
+    const int64_t cache_n = std::min<int64_t>(pr.reused, (int64_t) prompt_tokens);
+    const int64_t prompt_n = std::max<int64_t>(0, (int64_t) prompt_tokens - cache_n);
+    const double prompt_ms = generating ? (pr.ms > 0 ? pr.ms : (s["first_token"].get<double>() - t_start) * 1000.0) : (now - t_start) * 1000.0;
+    const double gen_ms = generating ? (now - s["first_token"].get<double>()) * 1000.0 : 0.0;
+    auto per_second = [](double n, double ms) { return n > 0 && ms > 0 ? json(py_round(n / (ms / 1000.0), 1)) : json(nullptr); };
+    auto per_token = [](double n, double ms) { return n > 0 && ms > 0 ? json(py_round(ms / n, 3)) : json(nullptr); };
+    return {{"cache_n", cache_n},
+            {"prompt_n", prompt_n},
+            {"prompt_ms", py_round(prompt_ms, 1)},
+            {"prompt_per_token_ms", per_token((double) prompt_n, prompt_ms)},
+            {"prompt_per_second", per_second((double) prompt_n, prompt_ms)},
+            {"predicted_n", gen},
+            {"predicted_ms", py_round(gen_ms, 1)},
+            {"predicted_per_token_ms", per_token((double) gen, gen_ms)},
+            {"predicted_per_second", per_second((double) gen, gen_ms)}};
+}
+
 void openai_chunks(Service& svc, const json& req, const std::vector<int32_t>& ids, bool thinking, const json& tools,
                    int64_t max_new, Cancel& cancel, const Runner* run, const std::optional<std::string>& force,
                    const ChunkSink& out) {
@@ -44,9 +76,20 @@ void openai_chunks(Service& svc, const json& req, const std::vector<int32_t>& id
     const std::string model = svc.model_for(req);
     // llama.cpp's flag and its default: a client that wants prompt progress asks for it
     const bool want_progress = truthy(jget(req, "return_progress"));
+    // ... and "timings_per_token": the speed so far in every chunk (the final chunk's timings are the request's own)
+    const bool want_timings = truthy(jget(req, "timings_per_token"));
     auto chunk = [&](json delta, const json& finish = nullptr) {
         return json{{"id", cid}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", model},
                     {"choices", json::array({{{"index", 0}, {"delta", std::move(delta)}, {"finish_reason", finish}}})}};
+    };
+    // a chunk of generated text, with the timings so far when the request asks for them
+    auto live_chunk = [&](json delta) {
+        json c = chunk(std::move(delta));
+        if (want_timings) {
+            const json t = live_timings(svc, ids.size());
+            if (!t.is_null()) c["timings"] = t;
+        }
+        return c;
     };
     {
         const json first = chunk({{"role", "assistant"}, {"content", ""}});
@@ -61,6 +104,10 @@ void openai_chunks(Service& svc, const json& req, const std::vector<int32_t>& id
             if (pp.is_null()) return out(nullptr);
             json c = chunk(json::object());
             c["prompt_progress"] = pp;
+            if (want_timings) {
+                const json t = live_timings(svc, ids.size());
+                if (!t.is_null()) c["timings"] = t;
+            }
             return out(&c);
         }
         if (kind == "mcp") {
@@ -70,22 +117,22 @@ void openai_chunks(Service& svc, const json& req, const std::vector<int32_t>& id
         }
         if (kind == "event") {
             if (ev->kind == "reasoning" && !ev->text.empty()) {
-                const json c = chunk({{"reasoning_content", ev->text}});
+                const json c = live_chunk({{"reasoning_content", ev->text}});
                 return out(&c);
             }
             if (ev->kind == "content" && !ev->text.empty()) {
-                const json c = chunk({{"content", ev->text}});
+                const json c = live_chunk({{"content", ev->text}});
                 return out(&c);
             }
             if (ev->kind == "tool_start") {
                 streamed[ev->call->id] = calls++;
-                const json c = chunk({{"tool_calls", json::array({{{"index", streamed[ev->call->id]}, {"id", ev->call->id},
+                const json c = live_chunk({{"tool_calls", json::array({{{"index", streamed[ev->call->id]}, {"id", ev->call->id},
                                                                    {"type", "function"},
                                                                    {"function", {{"name", ev->call->name}, {"arguments", ""}}}}})}});
                 return out(&c);
             }
             if (ev->kind == "tool_args") {
-                const json c = chunk({{"tool_calls", json::array({{{"index", streamed[ev->call->id]},
+                const json c = live_chunk({{"tool_calls", json::array({{{"index", streamed[ev->call->id]},
                                                                    {"function", {{"arguments", ev->text}}}}})}});
                 return out(&c);
             }
@@ -94,7 +141,7 @@ void openai_chunks(Service& svc, const json& req, const std::vector<int32_t>& id
                 return true;
             }
             if (ev->kind == "tool_call") {
-                const json c = chunk({{"tool_calls", json::array({{{"index", calls}, {"id", ev->call->id}, {"type", "function"},
+                const json c = live_chunk({{"tool_calls", json::array({{{"index", calls}, {"id", ev->call->id}, {"type", "function"},
                                                                    {"function", {{"name", ev->call->name},
                                                                                  {"arguments", py_dumps(ev->call->arguments, false)}}}}})}});
                 ++calls;

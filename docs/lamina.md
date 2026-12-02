@@ -89,6 +89,14 @@ line: `prompt eval time = ... ms / N tokens (... ms per token, ... tokens per se
 and `draft acceptance` where the engine drafts. The answers' `timings` object (`predicted_per_second`, `prompt_per_second`, ...) was already
 llama.cpp's.
 
+**The streaming speed fields.** A client written for llama.cpp that sends `"stream": true, "return_progress": true, "timings_per_token": true`
+reads the same fields from `lamina-server`'s `/v1/chat/completions`: every streamed chunk of text (content, reasoning, tool calls) carries
+`timings` (`cache_n`, `prompt_n`, `prompt_ms`, `prompt_per_token_ms`, `prompt_per_second`, `predicted_n`, `predicted_ms`, `predicted_per_token_ms`,
+`predicted_per_second`) as they stand at that point, the progress chunks while the prompt is read carry `prompt_progress` (`total`, `cache`,
+`processed`, `time_ms`) and `timings` too, and the last chunk has the request's own `timings` beside `usage`. Without `timings_per_token` only the
+last chunk has them, as in llama.cpp. Two differences: the progress chunks come at the engine's own beat while the prompt is read, not once per
+micro-batch, and with `--parallel` (batch slots) the per-chunk timings are left out (the engine's status is one global line there).
+
 **Flash-Next.** Qwen3.8-Flash-Next's engine (`qwen4exp`) has other options than the Qwen3.6 / 3.8-27B one: `--spec-draft-n-max N` becomes `--spec N+1`
 (2 to 8), the KV cache pair becomes `--kv`: `f16`/`f16` fp16, `q8_0`/`q8_0` int8, `-ctk q8_0 -ctv q4_0` k8v4, `q4_0`/`q4_0` q4_0 (other pairs, such as bf16, are dropped and Lamina's fp16 stays), and `--draft-vocab`, `-np` and `--lora*`, which only the other engine has, are dropped. (Its first
 start through this launcher failed with `lamina: unknown argument: --drafts-per-step`.)
