@@ -295,7 +295,8 @@ if (LLAMA_LAMINA_ENGINE)
             BUILD_COMMAND    ${CMAKE_COMMAND} --build <BINARY_DIR> --target lamina-server lamina
             INSTALL_COMMAND  ${CMAKE_COMMAND} -E copy <BINARY_DIR>/lamina-server ${CMAKE_BINARY_DIR}/bin/lamina-server
             COMMAND          ${CMAKE_COMMAND} -E copy <BINARY_DIR>/lamina ${CMAKE_BINARY_DIR}/bin/lamina
-            BUILD_ALWAYS     OFF
+            # the nested build is incremental (ninja does nothing when nothing changed): ON, so that a change in third_party/lamina reaches lamina-server
+            BUILD_ALWAYS     ON
             USES_TERMINAL_BUILD ON)
         message(STATUS "Lamina's Qwen engine: built with the project (lamina-server, lamina in ${CMAKE_BINARY_DIR}/bin)")
     else()

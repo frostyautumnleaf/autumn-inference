@@ -72,7 +72,7 @@ cmake --build build -j
 
 It needs the CUDA toolkit 13.0 or newer, CMake 3.22 and an RTX 30 series card or newer; without a CUDA build or with an older
 toolkit the configure says so and leaves it out (llama-server then keeps its own engine). `-DLLAMA_LAMINA_ENGINE=OFF` leaves it out
-on purpose. The first configure downloads the llama.cpp commit Lamina is built against (SHA-256 checked) into `build/lamina`; the
+on purpose. Every `cmake --build` runs the nested build too (it is incremental: nothing is compiled when nothing changed), so an update of `third_party/lamina` reaches `lamina-server`. The first configure downloads the llama.cpp commit Lamina is built against (SHA-256 checked) into `build/lamina`; the
 programs `lamina-server` and `lamina` land in `build/bin` beside `llama-server`.
 
 `llama-server` then serves a Qwen3.5 / 3.6 / 3.8 model file with it, automatically (`--engine auto`, the default): it starts
