@@ -85,7 +85,7 @@ to `--draft-vocab`, `--spec-type none` to `--drafts-per-step 0`, `--sleep-idle-s
 `--no-vision-gpu`, `--image-min/max-tokens` to `--vision-min/max-tokens`, `--log-file` to `--log`, and the ones named alike
 (`-m`, `--host`, `--port`, `--api-key`, `--mmproj`, `--temp`, `--top-p`, `--top-k`, `--min-p`, the penalties, `--lora`,
 `--lora-scaled`, `--chat-template-file`, `--offline`, `--cors-origins`, `--no-warmup`, `--repeat-stop-tokens`). `--jinja`, `-fa on` and
-`--spec-type draft-mtp` need nothing (the engine always does them). Everything else, and a value without an equivalent (`-ctk q4_0`,
+`--spec-type draft-mtp` need nothing (the engine always does them), and `--no-webui` / `--no-ui` are dropped: Lamina's web app is always served. Everything else, and a value without an equivalent (`-ctk q4_0`,
 `-fa off`, `--spec-type ngram-mod`), stops the start with llama.cpp's wording, `error: invalid argument: --mlock`. `--engine lamina` forces it (an error if it is not built); `--lamina-server PATH` names another program.
 Written without building or running it: the launcher compiles with llama-server; the engine's own build and the options' mapping have
 not been tried here.
