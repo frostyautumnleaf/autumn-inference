@@ -971,7 +971,7 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
     // no equivalent needed (Lamina's engine always does it), or the launcher's own
     static const std::vector<remap_t> ignored = {
         { { "--engine", "--lamina-server" }, "", 1 },
-        { { "--lamina-defaults", "--no-lamina-defaults", "--jinja", "--no-webui", "--no-ui", "--webui", "--ui" }, "", 0 },
+        { { "--lamina-defaults", "--no-lamina-defaults", "--jinja", "--no-webui", "--no-ui", "--webui", "--ui", "--props" }, "", 0 },
     };
 
     auto invalid = [](const std::string & a, const std::string & why) {
