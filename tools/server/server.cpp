@@ -923,15 +923,6 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
         return;
     }
 
-    // what only llama.cpp's engine does: auto keeps it
-    const bool llama_only =
-        !params.models_preset.empty() || params.embedding || !params.lora_adapters.empty() ||
-        !params.speculative.draft.mparams.empty() || params.arg_is_set("--spec-type") || params.arg_is_set("--cpu-moe") ||
-        params.arg_is_set("--n-cpu-moe") || params.arg_is_set("--override-tensor") || params.arg_is_set("-ot");
-    if (llama_only && !forced) {
-        return;
-    }
-
     // an option of llama.cpp that Lamina's engine does not have is an error, worded as llama.cpp words an invalid argument
     // (what is passed on is below; the rest would be dropped without a word)
     static const std::set<std::string> supported = {

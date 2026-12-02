@@ -77,8 +77,8 @@ programs `lamina-server` and `lamina` land in `build/bin` beside `llama-server`.
 `lamina-server` in its own place (`exec`), passing `-m`, `--host`, `--port`, `--api-key`, `--mmproj`, `-np`, `-c`, `-ctk`, `-ub` and
 `--temp` as the options Lamina has for them (the log says "serving ... with Lamina's engine"). The model must be a local file (a `-hf`
 model is not downloaded yet when the choice is made: download it first, or use `--engine lamina`). `--engine llama` keeps llama.cpp's
-engine, and so do `--spec-type`, `--cpu-moe`, `--n-cpu-moe`, `-ot`, `--lora`, `-md`, `--embedding` and a models preset, which Lamina's
-engine does not do. Any other option of llama.cpp that Lamina's engine does not have (`--mlock`, `-t`, ...) stops the start with llama.cpp's own wording, `error: invalid argument: --mlock`, instead of being dropped. `--engine lamina` forces it (an error if it is not built); `--lamina-server PATH` names another program.
+engine. The options Lamina's engine does not have, `--spec-type`, `--cpu-moe`, `--n-cpu-moe`, `-ot`, `--lora`, `-md`, `--embedding`, a models preset and all the others, are not a reason to fall back: for a Qwen model file with `lamina-server` built they stop the start.
+They stop the start (`--mlock`, `-t`, ...) with llama.cpp's own wording, `error: invalid argument: --mlock`, instead of being dropped. `--engine lamina` forces it (an error if it is not built); `--lamina-server PATH` names another program.
 Written without building or running it: the launcher compiles with llama-server; the engine's own build and the options' mapping have
 not been tried here.
 
