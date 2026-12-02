@@ -2,6 +2,7 @@
 // Each rule is a load's own, in its words; the load's place is named beside it.
 #include "lamina/core/model_check.hpp"
 
+#include "lamina/artifact/dequant.hpp"
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/artifact/model_family.hpp"
@@ -285,8 +286,8 @@ std::string qwen35_file_problem(const GgufModel& m) {
         const TensorInfo* t = m.find(name);
         if (!bad.empty()) return;
         if (t == nullptr) bad = "missing " + name;
-        else if (!is_float(t->type) && !(t->type == 8 && t->elements() % 32 == 0))
-            bad = name + " is " + t->type_name() + ", expected F32, BF16, F16 or Q8_0";
+        else if (!is_float(t->type) && !dequant_widenable((int) t->type, t->elements()))
+            bad = name + " is " + t->type_name() + ", expected F32, BF16, F16, Q8_0, Q4_0, Q5_0, Q5_1, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL or IQ4_XS";
     };
     auto mat = [&](const std::string& name) {
         const TensorInfo* t = m.find(name);

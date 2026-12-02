@@ -305,4 +305,44 @@ inline void dequantize_bf16(const uint8_t* p, float* out, int n) {
     for (int i = 0; i < n; ++i) out[i] = bf16_to_fp32(read_u16(p + 2 * i));
 }
 
+// ---- the block types that a small f32 tensor (Qwen's ssm_alpha, ssm_beta, ...) may be stored in, widened on the host.
+// Added for the Qwen engine: a file quantized with a recipe that also quantizes those tensors (Q4_K_M-style files keep
+// ssm_alpha / ssm_beta in Q4_K) has no f32 copy to read. ggml type ids; false for a type with no scalar dequantizer here.
+inline bool dequant_block_info(int type, int& elems, int& bytes) {
+    switch (type) {
+        case 2:  elems = 32;  bytes = 18;  return true;   // Q4_0
+        case 6:  elems = 32;  bytes = 22;  return true;   // Q5_0
+        case 7:  elems = 32;  bytes = 24;  return true;   // Q5_1
+        case 8:  elems = 32;  bytes = 34;  return true;   // Q8_0
+        case 11: elems = 256; bytes = 110; return true;   // Q3_K
+        case 12: elems = 256; bytes = 144; return true;   // Q4_K
+        case 13: elems = 256; bytes = 176; return true;   // Q5_K
+        case 14: elems = 256; bytes = 210; return true;   // Q6_K
+        case 20: elems = 32;  bytes = 18;  return true;   // IQ4_NL
+        case 23: elems = 256; bytes = 136; return true;   // IQ4_XS
+        default: return false;
+    }
+}
+// one block of a type dequant_block_info knows
+inline void dequantize_block(int type, const uint8_t* block, float* out) {
+    switch (type) {
+        case 2:  dequantize_q4_0(block, out); break;
+        case 6:  dequantize_q5_0(block, out); break;
+        case 7:  dequantize_q5_1(block, out); break;
+        case 8:  dequantize_q8_0(block, out); break;
+        case 11: dequantize_q3_K(block, out); break;
+        case 12: dequantize_q4_K(block, out); break;
+        case 13: dequantize_q5_K(block, out); break;
+        case 14: dequantize_q6_K(block, out); break;
+        case 20: dequantize_iq4_nl(block, out); break;
+        case 23: dequantize_iq4_xs(block, out); break;
+        default: break;
+    }
+}
+// true when a tensor of `elements` values in `type` can be widened block by block
+inline bool dequant_widenable(int type, uint64_t elements) {
+    int e = 0, b = 0;
+    return dequant_block_info(type, e, b) && elements % (uint64_t) e == 0;
+}
+
 } // namespace lamina

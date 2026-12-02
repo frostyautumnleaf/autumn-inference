@@ -18,6 +18,7 @@
 //
 // Modes: --serve (lamina-server's engine protocol: READY / GEN / T / DONE / STOP / PP), --tokens IDS or --tokens-file F
 // [--n N] [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
+#include "lamina/artifact/dequant.hpp"
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
@@ -1187,13 +1188,11 @@ bool tensor_floats(const lamina::TensorInfo& t, const uint8_t* src, std::vector<
     else if (t.type == 1)   // F16
         for (size_t i = 0; i < h.size(); ++i)
             h[i] = f16_to_f32((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
-    else if (t.type == 8 && h.size() % 32 == 0) {
-        // Q8_0 (the Q8_0 file stores ssm_alpha / ssm_beta so): blocks of an fp16 scale and 32 int8, widened here
-        for (size_t b = 0; b < h.size() / 32; ++b) {
-            const uint8_t* q = src + b * 34;
-            const float d = f16_to_f32((uint16_t) (q[0] | (q[1] << 8)));
-            for (int j = 0; j < 32; ++j) h[b * 32 + j] = d * (float) (int8_t) q[2 + j];
-        }
+    else if (lamina::dequant_widenable((int) t.type, h.size())) {
+        // block types (the Q8_0 file stores ssm_alpha / ssm_beta so, a Q4_K_M-style file in Q4_K): widened block by block
+        int be = 0, bb = 0;
+        lamina::dequant_block_info((int) t.type, be, bb);
+        for (size_t b = 0; b < h.size() / (size_t) be; ++b) lamina::dequantize_block((int) t.type, src + b * (size_t) bb, h.data() + b * (size_t) be);
     } else {
         return false;
     }
@@ -1204,7 +1203,7 @@ bool tensor_floats(const lamina::TensorInfo& t, const uint8_t* src, std::vector<
 float* upload_f32(const lamina::TensorInfo& t, const uint8_t* src) {
     std::vector<float> h;
     if (!tensor_floats(t, src, h)) {
-        std::fprintf(stderr, "lamina: %s is %s, expected F32, BF16, F16 or Q8_0\n", t.name.c_str(), t.type_name());
+        std::fprintf(stderr, "lamina: %s is %s, expected F32, BF16, F16, Q8_0, Q4_0, Q5_0, Q5_1, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL or IQ4_XS\n", t.name.c_str(), t.type_name());
         throw Fatal{1};
     }
     float* d = nullptr;
