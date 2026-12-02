@@ -30,6 +30,7 @@
 #include <windows.h>
 #include <process.h>
 #else
+#include <sched.h>
 #include <unistd.h>
 #endif
 
@@ -975,6 +976,7 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
 
     std::vector<std::string> args = { exe };
     bool has_model = false, has_host = false, has_port = false, has_keys = false, has_kv = false;
+    std::string n_threads, n_threads_batch; // -t, -tb
 
     for (int i = 1; argv[i] != nullptr; ++i) {
         std::string a = argv[i];
@@ -1038,6 +1040,12 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
                 args.push_back(t == "q8_0" ? "q8_0" : "fp16");
                 has_kv = true;
             }
+        } else if (a == "-t" || a == "--threads") {
+            const auto v = value(1);
+            n_threads = v.empty() ? "" : v[0];
+        } else if (a == "-tb" || a == "--threads-batch") {
+            const auto v = value(1);
+            n_threads_batch = v.empty() ? "" : v[0];
         } else if (a == "--spec-type") {
             // a list: none is no drafts, the file's own MTP block is what the engine drafts with, the others have no equivalent
             const auto v = value(1);
@@ -1048,6 +1056,60 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
         }
         // any other option has no equivalent in Lamina's engine, or the engine does it by itself (the web app, the
         // placement over the GPUs, the logging, the flash attention): dropped, its value is skipped by the loop
+    }
+
+    // the CPU threads: Lamina's CPU workers (the experts the GPUs do not hold) are its pool; -t, else -tb, is their number
+    {
+        const std::string & n = !n_threads.empty() ? n_threads : n_threads_batch;
+        if (!n.empty() && std::atoi(n.c_str()) > 0) {
+            args.push_back("--pool-workers");
+            args.push_back(n);
+        }
+    }
+
+    // The CPUs the engine may use (--cpu-range, --cpu-mask and their batch forms): the process is limited to them before it is
+    // replaced, and the limit is inherited by every thread of the engine. Lamina's pool takes its cores from the CPUs its process
+    // may run on, and its other threads (the host's, the CUDA driver's, the auxiliary ones) stay in the same set, so no other CPU
+    // is touched. --cpu-strict, --prio and --poll need nothing more: the set is a limit, not a hint.
+    {
+        const common_cpu_params & cp = params.cpuparams.mask_valid ? params.cpuparams : params.cpuparams_batch;
+        if (cp.mask_valid) {
+            int n_cpus = 0;
+            std::string list;
+            for (int i = 0; i < GGML_MAX_N_THREADS; ++i) {
+                if (cp.cpumask[i]) {
+                    ++n_cpus;
+                    list += (list.empty() ? "" : ",") + std::to_string(i);
+                }
+            }
+            if (n_cpus > 0) {
+                bool ok = false;
+#if defined(_WIN32)
+                DWORD_PTR mask = 0;
+                for (int i = 0; i < 64; ++i) {
+                    if (cp.cpumask[i]) {
+                        mask |= (DWORD_PTR) 1 << i;
+                    }
+                }
+                ok = mask != 0 && SetProcessAffinityMask(GetCurrentProcess(), mask) != 0;
+#else
+                cpu_set_t set;
+                CPU_ZERO(&set);
+                for (int i = 0; i < GGML_MAX_N_THREADS && i < CPU_SETSIZE; ++i) {
+                    if (cp.cpumask[i]) {
+                        CPU_SET(i, &set);
+                    }
+                }
+                ok = sched_setaffinity(0, sizeof(set), &set) == 0;
+#endif
+                if (!ok) {
+                    // the CPUs are not to be touched: no start on the whole machine instead
+                    fprintf(stderr, "error: cannot limit the process to the CPUs %s (--cpu-range / --cpu-mask): %s\n", list.c_str(), strerror(errno));
+                    exit(1);
+                }
+                SRV_INF("the engine is limited to %d CPUs: %s\n", n_cpus, list.c_str());
+            }
+        }
     }
 
     // what the command line left to the environment or to the defaults

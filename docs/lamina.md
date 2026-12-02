@@ -84,7 +84,15 @@ model is not downloaded yet when the choice is made: download it first, or use `
 to `--draft-vocab`, `--spec-type none` to `--drafts-per-step 0`, `--sleep-idle-seconds` to `--idle-unload-s`, `--no-mmproj-offload` to
 `--no-vision-gpu`, `--image-min/max-tokens` to `--vision-min/max-tokens`, `--log-file` to `--log`, and the ones named alike
 (`-m`, `--host`, `--port`, `--api-key`, `--mmproj`, `--temp`, `--top-p`, `--top-k`, `--min-p`, the penalties, `--lora`,
-`--lora-scaled`, `--chat-template-file`, `--offline`, `--cors-origins`, `--no-warmup`, `--repeat-stop-tokens`). Every other option of llama.cpp is dropped, with its value: either Lamina's engine has no equivalent (`--slots`, `--cache-prompt`,
+`--lora-scaled`, `--chat-template-file`, `--offline`, `--cors-origins`, `--no-warmup`, `--repeat-stop-tokens`). **CPUs.** `--cpu-range`, `--cpu-mask` (and their `-batch` forms) limit the whole process to those CPUs before `llama-server` is replaced
+by `lamina-server` (`sched_setaffinity` on Linux, `SetProcessAffinityMask` on Windows, the first 64 CPUs); every thread of the engine
+inherits the limit, Lamina's CPU pool takes its cores from the CPUs its process may run on, and its other threads (the host's, the CUDA
+driver's, the auxiliary ones) stay in the set, so no other CPU is touched. If the limit cannot be set the start stops (`error: cannot
+limit the process to the CPUs ...`) rather than run on the whole machine. `-t` (else `-tb`) becomes `--pool-workers`, the number of CPU
+workers for the experts the GPUs do not hold. `--cpu-strict`, `--prio` and `--poll` need nothing more: the set is a limit, not a hint.
+The limit was tested with a stand-in program (it ran on exactly the CPUs given); Lamina's pool was not run.
+
+Every other option of llama.cpp is dropped, with its value: either Lamina's engine has no equivalent (`--slots`, `--cache-prompt`,
 `--no-context-shift`, `-b`, `--n-predict`, `--spec-type ngram-mod`, a KV type other than f16 and q8_0, ...) or does it by itself (its web app
 and `GET /props`, `--jinja`, flash attention, the placement over the GPUs: `-ngl`, `--fit*`, `--device`, `--split-mode`, `-lm`, the logging).
 Nothing is an error: `--spec-type none` is `--drafts-per-step 0`, `draft-mtp` the engine's own. `--engine lamina` forces it (an error if it is not built); `--lamina-server PATH` names another program.
