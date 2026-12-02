@@ -27,7 +27,7 @@ git checkout lamina-inference-port
 
 # NVIDIA GPU (set the architecture of your card; 120 is an RTX 50 series)
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j --target llama-server llama-cli llama-completion llama-bench
+cmake --build build -j
 ```
 
 Other backends and platforms build as in llama.cpp: [docs/build.md](docs/build.md).
@@ -66,9 +66,10 @@ In `llama-server`. An option you give always wins over its default.
 
 ## Lamina's own Qwen engine
 
-`third_party/lamina` is Lamina's source. Build it beside llama-server with `-DLLAMA_LAMINA_ENGINE=ON` (CUDA toolkit 13+, an RTX 30
-series card or newer) and `llama-server` serves Qwen3.5 / 3.6 / 3.8 model files with it (`--engine auto|llama|lamina`). See
-[docs/lamina.md](docs/lamina.md#laminas-own-qwen-engine). It is not built or tried by default.
+`third_party/lamina` is Lamina's source. A normal CUDA build (CUDA toolkit 13+, CMake 3.22, an RTX 30 series card or newer) builds it
+beside llama-server, and `llama-server` then serves Qwen3.5 / 3.6 / 3.8 model files with it automatically (`--engine auto|llama|lamina`,
+`-DLLAMA_LAMINA_ENGINE=OFF` leaves it out). Without them the build says so and llama.cpp's engine serves. See
+[docs/lamina.md](docs/lamina.md#laminas-own-qwen-engine).
 
 ## What is not from Lamina
 

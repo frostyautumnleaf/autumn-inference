@@ -256,26 +256,51 @@ if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS)
     add_subdirectory(tools)
 endif()
 
-# Lamina's own engine for Qwen3.5 / 3.6 / 3.8 (third_party/lamina, MIT), built as the project it is, beside llama-server, which starts
-# it in place of its own engine for a Qwen model file (--engine). Needs the CUDA toolkit 13.0 or newer, CMake 3.22 and an NVIDIA GPU
-# of the RTX 30 series or newer; its first configure downloads the llama.cpp commit it is built against (SHA-256 checked).
-option(LLAMA_LAMINA_ENGINE "llama: build Lamina's Qwen engine (third_party/lamina) beside llama-server" OFF)
+# Lamina's own engine for Qwen3.5 / 3.6 / 3.8 (third_party/lamina, MIT), built as the project it is, as part of the normal build, beside
+# llama-server, which starts it in place of its own engine for a Qwen model file (--engine auto, the default). It needs a CUDA build
+# (GGML_CUDA=ON) with the toolkit 13.0 or newer and CMake 3.22; without them it is left out with a message, and llama-server keeps its
+# own engine. Its first configure downloads the llama.cpp commit it is built against (SHA-256 checked). -DLLAMA_LAMINA_ENGINE=OFF leaves it out.
+option(LLAMA_LAMINA_ENGINE "llama: build Lamina's Qwen engine (third_party/lamina) beside llama-server" ON)
 if (LLAMA_LAMINA_ENGINE)
-    include(ExternalProject)
-    if (DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
-        set(LAMINA_CUDA_ARCH_ARG -DCMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES})
+    set(_lamina_ok TRUE)
+    set(_lamina_why "")
+    if (NOT GGML_CUDA)
+        set(_lamina_ok FALSE)
+        set(_lamina_why "it needs a CUDA build (-DGGML_CUDA=ON)")
+    elseif (CMAKE_VERSION VERSION_LESS 3.22)
+        set(_lamina_ok FALSE)
+        set(_lamina_why "it needs CMake 3.22 or newer")
     else()
-        set(LAMINA_CUDA_ARCH_ARG -DCMAKE_CUDA_ARCHITECTURES=native)
+        find_package(CUDAToolkit QUIET)
+        if (NOT CUDAToolkit_FOUND OR CUDAToolkit_VERSION VERSION_LESS 13.0)
+            set(_lamina_ok FALSE)
+            set(_lamina_why "it needs the CUDA toolkit 13.0 or newer (found: ${CUDAToolkit_VERSION})")
+        endif()
     endif()
-    ExternalProject_Add(lamina-engine
-        SOURCE_DIR       ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lamina
-        BINARY_DIR       ${CMAKE_BINARY_DIR}/lamina
-        CMAKE_ARGS       -DCMAKE_BUILD_TYPE=Release -DLAMINA_ENABLE_CUDA=ON ${LAMINA_CUDA_ARCH_ARG}
-        BUILD_COMMAND    ${CMAKE_COMMAND} --build <BINARY_DIR> --target lamina-server lamina
-        INSTALL_COMMAND  ${CMAKE_COMMAND} -E copy <BINARY_DIR>/lamina-server ${CMAKE_BINARY_DIR}/bin/lamina-server
-        COMMAND          ${CMAKE_COMMAND} -E copy <BINARY_DIR>/lamina ${CMAKE_BINARY_DIR}/bin/lamina
-        BUILD_ALWAYS     OFF
-        USES_TERMINAL_BUILD ON)
+
+    if (_lamina_ok)
+        include(ExternalProject)
+        if (POLICY CMP0225)
+            cmake_policy(SET CMP0225 OLD)
+        endif()
+        if (DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
+            set(LAMINA_CUDA_ARCH_ARG -DCMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES})
+        else()
+            set(LAMINA_CUDA_ARCH_ARG -DCMAKE_CUDA_ARCHITECTURES=native)
+        endif()
+        ExternalProject_Add(lamina-engine
+            SOURCE_DIR       ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lamina
+            BINARY_DIR       ${CMAKE_BINARY_DIR}/lamina
+            CMAKE_ARGS       -DCMAKE_BUILD_TYPE=Release -DLAMINA_ENABLE_CUDA=ON ${LAMINA_CUDA_ARCH_ARG}
+            BUILD_COMMAND    ${CMAKE_COMMAND} --build <BINARY_DIR> --target lamina-server lamina
+            INSTALL_COMMAND  ${CMAKE_COMMAND} -E copy <BINARY_DIR>/lamina-server ${CMAKE_BINARY_DIR}/bin/lamina-server
+            COMMAND          ${CMAKE_COMMAND} -E copy <BINARY_DIR>/lamina ${CMAKE_BINARY_DIR}/bin/lamina
+            BUILD_ALWAYS     OFF
+            USES_TERMINAL_BUILD ON)
+        message(STATUS "Lamina's Qwen engine: built with the project (lamina-server, lamina in ${CMAKE_BINARY_DIR}/bin)")
+    else()
+        message(STATUS "Lamina's Qwen engine: left out, ${_lamina_why}; llama-server keeps its own engine")
+    endif()
 endif()
 
 if (LLAMA_BUILD_APP)

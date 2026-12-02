@@ -61,21 +61,26 @@ tokens/s, code 134 -> 149. The clock lock could only be tested up to its refusal
 ## Lamina's own Qwen engine
 
 `third_party/lamina` is Lamina's source (MIT, `third_party/lamina/LICENSE`), unchanged. Lamina's engines are not code that can be
-merged into llama.cpp's graphs, so it is built as the project it is, beside llama-server:
+merged into llama.cpp's graphs, so it is built as the project it is, **as part of the normal CUDA build**, beside llama-server:
 
 ```sh
-cmake -B build -DGGML_CUDA=ON -DLLAMA_LAMINA_ENGINE=ON     # needs the CUDA toolkit 13.0+, CMake 3.22+, an RTX 30 series card or newer
-cmake --build build -j --target llama-server lamina-engine
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120
+cmake --build build -j
 ```
 
-The first configure downloads the llama.cpp commit Lamina is built against (SHA-256 checked) into `build/lamina`; the programs
-`lamina-server` and `lamina` land in `build/bin` beside `llama-server`. `llama-server` then starts `lamina-server` in its own place
-(`exec`) for a Qwen3.5 / 3.6 / 3.8 model file (`--engine auto`, the default, when `lamina-server` is there), passing `-m`, `--host`,
-`--port`, `--api-key`, `--mmproj`, `-np`, `-c`, `-ctk`, `-ub` and `--temp` as the options Lamina has for them. Not passed: the rest
-of llama.cpp's options; `--engine lamina` forces it (Lamina's own options, `lamina-server --help`, can be given to `lamina-server` directly), `--engine llama`
-or any of `--spec-type`, `--cpu-moe`, `--n-cpu-moe`, `-ot`, `--lora`, `-md`, `--embedding` or a models preset keep llama.cpp's engine.
-`--lamina-server PATH` names another program. Written without building or running it: the launcher compiles with llama-server; the
-engine's own build and the options' mapping have not been tried here.
+It needs the CUDA toolkit 13.0 or newer, CMake 3.22 and an RTX 30 series card or newer; without a CUDA build or with an older
+toolkit the configure says so and leaves it out (llama-server then keeps its own engine). `-DLLAMA_LAMINA_ENGINE=OFF` leaves it out
+on purpose. The first configure downloads the llama.cpp commit Lamina is built against (SHA-256 checked) into `build/lamina`; the
+programs `lamina-server` and `lamina` land in `build/bin` beside `llama-server`.
+
+`llama-server` then serves a Qwen3.5 / 3.6 / 3.8 model file with it, automatically (`--engine auto`, the default): it starts
+`lamina-server` in its own place (`exec`), passing `-m`, `--host`, `--port`, `--api-key`, `--mmproj`, `-np`, `-c`, `-ctk`, `-ub` and
+`--temp` as the options Lamina has for them (the log says "serving ... with Lamina's engine"). The model must be a local file (a `-hf`
+model is not downloaded yet when the choice is made: download it first, or use `--engine lamina`). `--engine llama` keeps llama.cpp's
+engine, and so do `--spec-type`, `--cpu-moe`, `--n-cpu-moe`, `-ot`, `--lora`, `-md`, `--embedding` and a models preset, which Lamina's
+engine does not do. `--engine lamina` forces it (an error if it is not built); `--lamina-server PATH` names another program.
+Written without building or running it: the launcher compiles with llama-server; the engine's own build and the options' mapping have
+not been tried here.
 
 ## Not ported
 
