@@ -923,58 +923,170 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
         return;
     }
 
-    // an option of llama.cpp that Lamina's engine does not have is an error, worded as llama.cpp words an invalid argument
-    // (what is passed on is below; the rest would be dropped without a word)
-    static const std::set<std::string> supported = {
-        "-m", "--model", "--host", "--port", "--api-key", "--mmproj", "-np", "--parallel", "-c", "--ctx-size",
-        "-ctk", "--cache-type-k", "-ctv", "--cache-type-v", "-ub", "--ubatch-size", "--temp", "--temperature",
-        "--engine", "--lamina-server", "--lamina-defaults", "--no-lamina-defaults",
+    // The options of llama.cpp are given to Lamina's engine as the options it has for them (a table of their names; a value that has
+    // no equivalent, such as a KV cache type of 4 bits, is an error too). An option of llama.cpp that Lamina's engine does not have is
+    // an error, worded as llama.cpp words an invalid argument.
+    struct remap_t { std::vector<const char *> names; const char * to; int nargs; };
+    static const std::vector<remap_t> remaps = {
+        { { "-m", "--model" },                            "--model",                    1 },
+        { { "--host" },                                   "--host",                     1 },
+        { { "--port" },                                   "--port",                     1 },
+        { { "--api-key" },                                "--api-key",                  1 },
+        { { "-mm", "--mmproj" },                          "--mmproj",                   1 },
+        { { "--no-mmproj" },                              "--no-mmproj",                0 },
+        { { "--no-mmproj-offload" },                      "--no-vision-gpu",            0 },
+        { { "--image-min-tokens" },                       "--vision-min-tokens",        1 },
+        { { "--image-max-tokens" },                       "--vision-max-tokens",        1 },
+        { { "-np", "--parallel" },                        "--parallel",                 1 },
+        { { "-c", "--ctx-size" },                         "--max-context",              1 },
+        { { "-ub", "--ubatch-size" },                     "--prefill",                  1 },
+        { { "--temp", "--temperature" },                  "--temperature",              1 },
+        { { "--top-p" },                                  "--top-p",                    1 },
+        { { "--top-k" },                                  "--top-k",                    1 },
+        { { "--min-p" },                                  "--min-p",                    1 },
+        { { "--presence-penalty" },                       "--presence-penalty",         1 },
+        { { "--frequency-penalty" },                      "--frequency-penalty",        1 },
+        { { "--repeat-penalty" },                         "--repetition-penalty",       1 },
+        { { "--repeat-last-n" },                          "--penalty-last-n",           1 },
+        { { "-s", "--seed" },                             "--seed",                     1 },
+        { { "-a", "--alias" },                            "--aliases",                  1 },
+        { { "--chat-template-file" },                     "--chat-template-file",       1 },
+        { { "--reasoning-budget" },                       "--reasoning-budget-tokens",  1 },
+        { { "--log-file" },                               "--log",                      1 },
+        { { "--offline" },                                "--offline",                  0 },
+        { { "--cors-origins" },                           "--cors-origins",             1 },
+        { { "--sleep-idle-seconds" },                     "--idle-unload-s",            1 },
+        { { "--no-warmup" },                              "--no-warmup",                0 },
+        { { "--lora" },                                   "--lora",                     1 },
+        { { "--lora-scaled" },                            "--lora-scaled",              1 },
+        { { "--spec-draft-n-max", "--draft-max", "--draft", "--draft-n" }, "--drafts-per-step", 1 },
+        { { "--spec-draft-p-min", "--draft-p-min" },      "--spec-min-p",               1 },
+        { { "--spec-draft-vocab", "--draft-vocab" },      "--draft-vocab",              1 },
+        { { "-ctxcp", "--ctx-checkpoints", "--swa-checkpoints" }, "--prompt-cache",     1 },
+        { { "-cram", "--cache-ram" },                     "--conversation-cache-mib",   1 },
+        { { "--cache-disk-dir" },                         "--conversation-spill-dir",   1 },
+        { { "--cache-disk-mib" },                         "--conversation-spill-mib",   1 },
+        { { "--repeat-stop-tokens" },                     "--repeat-stop-tokens",       1 },
     };
+    // no equivalent needed (Lamina's engine always does it), or the launcher's own
+    static const std::vector<remap_t> ignored = {
+        { { "--engine", "--lamina-server" }, "", 1 },
+        { { "--lamina-defaults", "--no-lamina-defaults", "--jinja" }, "", 0 },
+    };
+
+    auto invalid = [](const std::string & a, const std::string & why) {
+        fprintf(stderr, "error: invalid argument: %s\n", a.c_str());
+        fprintf(stderr, "(Lamina's engine serves this model: %s; --engine llama serves it with llama.cpp's engine)\n", why.c_str());
+        exit(1);
+    };
+
+    std::vector<std::string> args = { exe };
+    bool has_model = false, has_host = false, has_port = false, has_keys = false, has_kv = false;
+
     for (int i = 1; argv[i] != nullptr; ++i) {
         std::string a = argv[i];
         if (a.compare(0, 2, "--") == 0) {
             std::replace(a.begin(), a.end(), '_', '-');
         }
-        if (a.size() > 1 && a[0] == '-' && params.arg_is_set(a) && !supported.count(a)) {
-            fprintf(stderr, "error: invalid argument: %s\n", a.c_str());
-            fprintf(stderr, "(Lamina's engine serves this model: it does not have this option of llama.cpp; --engine llama serves it with llama.cpp's engine)\n");
-            exit(1);
+        if (a.size() < 2 || a[0] != '-' || !params.arg_is_set(a)) {
+            continue; // a value, taken with its option
+        }
+
+        auto value = [&](int n) {
+            std::vector<std::string> v;
+            for (int k = 1; k <= n; ++k) {
+                if (argv[i + k] == nullptr) {
+                    break;
+                }
+                v.push_back(argv[i + k]);
+            }
+            i += (int) v.size();
+            return v;
+        };
+
+        bool done = false;
+        for (const auto & r : ignored) {
+            for (const char * n : r.names) {
+                if (a == n) {
+                    value(r.nargs);
+                    done = true;
+                }
+            }
+        }
+        if (done) {
+            continue;
+        }
+
+        for (const auto & r : remaps) {
+            for (const char * n : r.names) {
+                if (a != n) {
+                    continue;
+                }
+                const auto v = value(r.nargs);
+                args.push_back(r.to);
+                args.insert(args.end(), v.begin(), v.end());
+                has_model = has_model || std::string(r.to) == "--model";
+                has_host  = has_host  || std::string(r.to) == "--host";
+                has_port  = has_port  || std::string(r.to) == "--port";
+                has_keys  = has_keys  || std::string(r.to) == "--api-key";
+                done = true;
+            }
+        }
+        if (done) {
+            continue;
+        }
+
+        // the options that need more than a new name
+        if (a == "-ctk" || a == "--cache-type-k" || a == "-ctv" || a == "--cache-type-v") {
+            const auto v = value(1);
+            const std::string t = v.empty() ? "" : v[0];
+            if (t != "f16" && t != "q8_0") {
+                invalid(a + " " + t, "its KV cache is f16 or q8_0 (--kv), not '" + t + "'");
+            }
+            if (!has_kv) {
+                args.push_back("--kv");
+                args.push_back(t == "q8_0" ? "q8_0" : "fp16");
+                has_kv = true;
+            }
+        } else if (a == "--spec-type") {
+            const auto v = value(1);
+            const std::string t = v.empty() ? "" : v[0];
+            if (t == "none") {
+                args.push_back("--drafts-per-step");
+                args.push_back("0");
+            } else if (t != "draft-mtp") { // the file's own MTP block is what the engine drafts with
+                invalid(a + " " + t, "it drafts with the model's own MTP block only (--spec-type draft-mtp or none)");
+            }
+        } else if (a == "-fa" || a == "--flash-attn") {
+            const auto v = value(1);
+            if (!v.empty() && (v[0] == "off" || v[0] == "0")) {
+                invalid(a + " " + v[0], "its attention is always flash attention");
+            }
+        } else {
+            invalid(a, "it does not have this option of llama.cpp");
         }
     }
 
-    std::vector<std::string> args = { exe, "-m", model, "--host", params.hostnames.empty() ? "127.0.0.1" : params.hostnames.front(),
-                                      "--port", std::to_string(params.port) };
-    if (!params.api_keys.empty()) {
+    // what the command line left to the environment or to the defaults
+    if (!has_model) {
+        args.push_back("--model");
+        args.push_back(model);
+    }
+    if (!has_host) {
+        args.push_back("--host");
+        args.push_back(params.hostnames.empty() ? "127.0.0.1" : params.hostnames.front());
+    }
+    if (!has_port) {
+        args.push_back("--port");
+        args.push_back(std::to_string(params.port));
+    }
+    if (!has_keys && !params.api_keys.empty()) {
         std::string keys;
         for (const auto & k : params.api_keys) {
             keys += (keys.empty() ? "" : ",") + k;
         }
         args.push_back("--api-key");
         args.push_back(keys);
-    }
-    if (!params.mmproj.path.empty()) {
-        args.push_back("--mmproj");
-        args.push_back(params.mmproj.path);
-    }
-    if (params.arg_is_set("-np") || params.arg_is_set("--parallel")) {
-        args.push_back("--parallel");
-        args.push_back(std::to_string(params.n_parallel));
-    }
-    if (params.arg_is_set("-c") || params.arg_is_set("--ctx-size")) {
-        args.push_back("--max-context");
-        args.push_back(std::to_string(params.n_ctx));
-    }
-    if (params.arg_is_set("-ctk") || params.arg_is_set("--cache-type-k")) {
-        args.push_back("--kv");
-        args.push_back(params.cache_type_k == GGML_TYPE_Q8_0 ? "q8_0" : "fp16");
-    }
-    if (params.arg_is_set("-ub") || params.arg_is_set("--ubatch-size")) {
-        args.push_back("--prefill");
-        args.push_back(std::to_string(params.n_ubatch));
-    }
-    if (params.arg_is_set("--temp") || params.arg_is_set("--temperature")) {
-        args.push_back("--temperature");
-        args.push_back(std::to_string(params.sampling.temp));
     }
 
     SRV_INF("serving %s (%s) with Lamina's engine: %s\n", model.c_str(), arch.c_str(), exe.c_str());

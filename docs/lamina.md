@@ -76,9 +76,17 @@ programs `lamina-server` and `lamina` land in `build/bin` beside `llama-server`.
 `llama-server` then serves a Qwen3.5 / 3.6 / 3.8 model file with it, automatically (`--engine auto`, the default): it starts
 `lamina-server` in its own place (`exec`), passing `-m`, `--host`, `--port`, `--api-key`, `--mmproj`, `-np`, `-c`, `-ctk`, `-ub` and
 `--temp` as the options Lamina has for them (the log says "serving ... with Lamina's engine"). The model must be a local file (a `-hf`
-model is not downloaded yet when the choice is made: download it first, or use `--engine lamina`). `--engine llama` keeps llama.cpp's
-engine. The options Lamina's engine does not have, `--spec-type`, `--cpu-moe`, `--n-cpu-moe`, `-ot`, `--lora`, `-md`, `--embedding`, a models preset and all the others, are not a reason to fall back: for a Qwen model file with `lamina-server` built they stop the start.
-They stop the start (`--mlock`, `-t`, ...) with llama.cpp's own wording, `error: invalid argument: --mlock`, instead of being dropped. `--engine lamina` forces it (an error if it is not built); `--lamina-server PATH` names another program.
+model is not downloaded yet when the choice is made: download it first, or use `--engine lamina`). `--engine llama` keeps llama.cpp's engine. The options of llama.cpp that Lamina has an equivalent for are remapped: `-c` to
+`--max-context`, `-ub` to `--prefill`, `-np` to `--parallel`, `-ctk`/`-ctv` (f16, q8_0) to `--kv`, `--repeat-penalty` to
+`--repetition-penalty`, `-s` to `--seed`, `-a` to `--aliases`, `--reasoning-budget` to `--reasoning-budget-tokens`, `--ctx-checkpoints` to
+`--prompt-cache`, `--cache-ram` to `--conversation-cache-mib`, `--cache-disk-dir` / `--cache-disk-mib` to `--conversation-spill-dir` /
+`--conversation-spill-mib`, `--spec-draft-n-max` to `--drafts-per-step`, `--spec-draft-p-min` to `--spec-min-p`, `--spec-draft-vocab`
+to `--draft-vocab`, `--spec-type none` to `--drafts-per-step 0`, `--sleep-idle-seconds` to `--idle-unload-s`, `--no-mmproj-offload` to
+`--no-vision-gpu`, `--image-min/max-tokens` to `--vision-min/max-tokens`, `--log-file` to `--log`, and the ones named alike
+(`-m`, `--host`, `--port`, `--api-key`, `--mmproj`, `--temp`, `--top-p`, `--top-k`, `--min-p`, the penalties, `--lora`,
+`--lora-scaled`, `--chat-template-file`, `--offline`, `--cors-origins`, `--no-warmup`, `--repeat-stop-tokens`). `--jinja`, `-fa on` and
+`--spec-type draft-mtp` need nothing (the engine always does them). Everything else, and a value without an equivalent (`-ctk q4_0`,
+`-fa off`, `--spec-type ngram-mod`), stops the start with llama.cpp's wording, `error: invalid argument: --mlock`. `--engine lamina` forces it (an error if it is not built); `--lamina-server PATH` names another program.
 Written without building or running it: the launcher compiles with llama-server; the engine's own build and the options' mapping have
 not been tried here.
 
