@@ -615,6 +615,26 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             std::snprintf(buf, sizeof buf, "[lamina] done: %lld tokens in %.0f s (%.1f tok/s) (%s, cancel=%s)", (long long) n, el, r,
                           finish.c_str(), cancel.is_set() ? "True" : "False");
             say(std::string(buf) + hit_msg);
+            if (timings.is_object()) {
+                // llama.cpp's print_timing, from the engine's own clock: the speed of the prompt and of the generation, token drafts
+                auto num = [&](const char* key) { return jget(timings, key).is_number() ? jget(timings, key).get<double>() : 0.0; };
+                char tb[256];
+                std::snprintf(tb, sizeof tb, "[lamina] prompt eval time = %10.2f ms / %6lld tokens (%8.2f ms per token, %8.2f tokens per second)%s",
+                              num("prompt_ms"), (long long) num("prompt_n"), num("prompt_per_token_ms"), num("prompt_per_second"),
+                              num("cache_n") > 0 ? (", " + std::to_string((long long) num("cache_n")) + " tokens reused").c_str() : "");
+                say(tb);
+                std::snprintf(tb, sizeof tb, "[lamina]        eval time = %10.2f ms / %6lld tokens (%8.2f ms per token, %8.2f tokens per second)",
+                              num("predicted_ms"), (long long) num("predicted_n"), num("predicted_per_token_ms"), num("predicted_per_second"));
+                say(tb);
+                std::snprintf(tb, sizeof tb, "[lamina]       total time = %10.2f ms / %6lld tokens", num("prompt_ms") + num("predicted_ms"),
+                              (long long) (num("prompt_n") + num("predicted_n")));
+                say(tb);
+                if (jget(timings, "draft_n").is_number() && num("draft_n") > 0) {
+                    std::snprintf(tb, sizeof tb, "[lamina] draft acceptance = %.5f (%lld accepted / %lld generated)",
+                                  num("draft_n_accepted") / num("draft_n"), (long long) num("draft_n_accepted"), (long long) num("draft_n"));
+                    say(tb);
+                }
+            }
             if (finish == "length" && (parser.state() == "reasoning" || parser.state() == "rcall"))
                 say("[lamina] the reply reached max tokens while still thinking, so it has no answer: a thinking budget "
                     "(reasoning_budget_tokens, in the request or in the config for every request) leaves room to answer");
