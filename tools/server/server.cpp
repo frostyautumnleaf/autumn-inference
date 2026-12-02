@@ -948,7 +948,6 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
         { { "--frequency-penalty" },                      "--frequency-penalty",        1 },
         { { "--repeat-penalty" },                         "--repetition-penalty",       1 },
         { { "--repeat-last-n" },                          "--penalty-last-n",           1 },
-        { { "-s", "--seed" },                             "--seed",                     1 },
         { { "-a", "--alias" },                            "--aliases",                  1 },
         { { "--chat-template-file" },                     "--chat-template-file",       1 },
         { { "--reasoning-budget" },                       "--reasoning-budget-tokens",  1 },
@@ -1046,6 +1045,13 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
         } else if (a == "-tb" || a == "--threads-batch") {
             const auto v = value(1);
             n_threads_batch = v.empty() ? "" : v[0];
+        } else if (a == "-s" || a == "--seed") {
+            // llama.cpp's -1 is a random seed, which is Lamina's without a seed (it takes positive integers only)
+            const auto v = value(1);
+            if (!v.empty() && std::atoll(v[0].c_str()) > 0) {
+                args.push_back("--seed");
+                args.push_back(v[0]);
+            }
         } else if (a == "--spec-type") {
             // a list: none is no drafts, the file's own MTP block is what the engine drafts with, the others have no equivalent
             const auto v = value(1);
@@ -1084,6 +1090,33 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
             }
         }
         args = std::move(out);
+    }
+
+    // The GPUs (--device, with --main-gpu): Lamina's --gpu again for each, the first runs the model, the others hold experts or layers. Each is named by
+    // its PCI bus id, which is the same card in both programs whatever order the CUDA runtime or nvidia-smi numbers them in.
+    if (params.arg_is_set("--device") || params.arg_is_set("-dev")) {
+        std::vector<std::string> ids;
+        for (auto * dev : params.devices) {
+            if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                continue;
+            }
+            ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(dev, &props);
+            if (props.device_id != nullptr && props.device_id[0] != '\0') {
+                ids.push_back(props.device_id);
+            }
+        }
+        if (!ids.empty()) {
+            const size_t main = (size_t) params.main_gpu < ids.size() ? (size_t) params.main_gpu : 0;
+            args.push_back("--gpu");
+            args.push_back(ids[main]);
+            for (size_t i = 0; i < ids.size(); ++i) {
+                if (i != main) {
+                    args.push_back("--gpu");
+                    args.push_back(ids[i]);
+                }
+            }
+        }
     }
 
     // the CPU threads: Lamina's CPU workers (the experts the GPUs do not hold) are its pool; -t, else -tb, is their number

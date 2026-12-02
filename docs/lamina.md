@@ -88,6 +88,11 @@ to `--draft-vocab`, `--spec-type none` to `--drafts-per-step 0`, `--sleep-idle-s
 (2 to 8), `-ctk q8_0` becomes `--kv int8`, and `--draft-vocab`, `-np` and `--lora*`, which only the other engine has, are dropped. (Its first
 start through this launcher failed with `lamina: unknown argument: --drafts-per-step`.)
 
+**GPUs.** `--device` / `-dev` (with `--main-gpu`, the index in that list) becomes one `--gpu <PCI bus id>` for each card, the main one first
+(Lamina's first `--gpu` runs the model, the others hold experts or layers): the bus id names the same card whatever order the CUDA runtime or
+`nvidia-smi` numbers them in. Without `--device` Lamina picks (its own rule: the RTX 30 or newer with the most VRAM that drives no display).
+`--tensor-split` and `--split-mode` are dropped. `--seed -1` (random in llama.cpp) is dropped: Lamina takes positive seeds only.
+
 **CPUs.** `--cpu-range`, `--cpu-mask` (and their `-batch` forms) limit the whole process to those CPUs before `llama-server` is replaced
 by `lamina-server` (`sched_setaffinity` on Linux, `SetProcessAffinityMask` on Windows, the first 64 CPUs); every thread of the engine
 inherits the limit, Lamina's CPU pool takes its cores from the CPUs its process may run on, and its other threads (the host's, the CUDA
