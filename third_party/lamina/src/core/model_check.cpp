@@ -209,7 +209,8 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
                 for (const TensorInfo& t : m.shard(s).tensors()) {
                     if (!hc_matrix(t.name)) continue;
                     const std::string tn = t.type_name();
-                    if (t.shape.size() != 2 || t.shape[0] % 32 != 0 || (tn != "Q8_0" && tn != "BF16" && tn != "F16" && tn != "F32"))
+                    if (t.shape.size() != 2 || t.shape[0] % 32 != 0 ||
+                        (tn != "Q8_0" && tn != "BF16" && tn != "F16" && tn != "F32" && !dequant_widenable((int) t.type, t.shape[0])))
                         return "hc q8: " + t.name + " has another shape or type (" + tn + ")";
                 }
         // the PLE table (PleTable::open: its shape, its row format, its span in the file) and the PLE's weights

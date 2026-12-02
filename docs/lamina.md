@@ -86,7 +86,11 @@ model is not downloaded yet when the choice is made: download it first, or use `
 to `--draft-vocab`, `--spec-type none` to `--drafts-per-step 0`, `--sleep-idle-seconds` to `--idle-unload-s`, `--no-mmproj-offload` to
 `--no-vision-gpu`, `--image-min/max-tokens` to `--vision-min/max-tokens`, `--log-file` to `--log`, and the ones named alike
 (`-m`, `--host`, `--port`, `--api-key`, `--mmproj`, `--temp`, `--top-p`, `--top-k`, `--min-p`, the penalties, `--lora`,
-`--lora-scaled`, `--chat-template-file`, `--offline`, `--cors-origins`, `--no-warmup`, `--repeat-stop-tokens`). **Speed in the log.** After each request, `lamina-server` prints llama.cpp's `print_timing` lines from the engine's own clock beside its "done"
+`--lora-scaled`, `--chat-template-file`, `--offline`, `--cors-origins`, `--no-warmup`, `--repeat-stop-tokens`). **Flash-Next files with block-quantized hyper-connection matrices.** The engine serves the hyper-connection matrices in 8 bits (`--hc-q8`, on by default), from Q8_0, BF16, F16 or F32
+files; a Q4_K_M-style file stores them in Q4_K and the engine stopped at its start (`hc q8: blk.0.hc_attn_down.weight has another shape or type (Q4_K)`, and the server started it
+again). They are now widened block by block with the same dequantizers as above (Q4_0, Q5_0, Q5_1, Q3_K..Q6_K, IQ4_NL, IQ4_XS) and rounded to 8 bits as BF16 rows are.
+
+**Speed in the log.** After each request, `lamina-server` prints llama.cpp's `print_timing` lines from the engine's own clock beside its "done"
 line: `prompt eval time = ... ms / N tokens (... ms per token, ... tokens per second)`, `eval time = ... (... tokens per second)`, `total time`,
 and `draft acceptance` where the engine drafts. The answers' `timings` object (`predicted_per_second`, `prompt_per_second`, ...) was already
 llama.cpp's.

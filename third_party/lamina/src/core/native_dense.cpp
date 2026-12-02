@@ -1,4 +1,5 @@
 #include "lamina/core/native_dense.hpp"
+#include "lamina/artifact/dequant.hpp"
 #include "lamina/core/weights.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
@@ -325,7 +326,8 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
             const lamina::TensorInfo* t;
             WeightRef* ref;
             bool q8_0;    // the GGUF's own Q8_0 blocks, split into codes and scales
-            int kind;     // else the rows' type: 0 F32, 1 F16, 2 BF16
+            int kind;     // else the rows' type: 0 F32, 1 F16, 2 BF16, 3 a block type (dequant.hpp)
+            int type = 0; // its ggml type, for kind 3
             void* dq = nullptr;
             void* ds = nullptr;
         };
@@ -341,12 +343,15 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
                 }
                 WeightRef& ref = found->second;
                 const std::string tn = t.type_name();
+                // a Q4_K_M-style file stores them in a block type (Q4_K, Q5_K, Q6_K ...): widened row by row, then rounded to 8 bits as BF16 ones are
+                const bool block_type = tn != "Q8_0" && lamina::dequant_widenable((int) t.type, (uint64_t) ref.ne0);
                 if (t.shape.size() != 2 || t.shape[0] != (uint64_t) ref.ne0 || t.shape[1] != (uint64_t) ref.ne1 ||
-                    ref.ne0 % 32 != 0 || (tn != "Q8_0" && tn != "BF16" && tn != "F16" && tn != "F32")) {
+                    ref.ne0 % 32 != 0 || (tn != "Q8_0" && tn != "BF16" && tn != "F16" && tn != "F32" && !block_type)) {
                     err = "hc q8: " + t.name + " has another shape or type (" + tn + ")";
                     return false;
                 }
-                Job j{&t, &ref, tn == "Q8_0", tn == "F32" ? 0 : tn == "F16" ? 1 : 2};
+                Job j{&t, &ref, tn == "Q8_0", tn == "F32" ? 0 : tn == "F16" ? 1 : tn == "BF16" ? 2 : 3};
+                j.type = (int) t.type;
                 const size_t n = (size_t) (ref.ne0 * ref.ne1);
                 if (cudaMalloc(&j.dq, n) != cudaSuccess || cudaMalloc(&j.ds, n / 32 * 2) != cudaSuccess) {
                     if (j.dq) cudaFree(j.dq);
@@ -382,6 +387,15 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
                                 std::memcpy(sr + b, bl + b * 34, 2);
                                 std::memcpy(qr + b * 32, bl + b * 34 + 2, 32);
                             }
+                            continue;
+                        }
+                        if (j.kind == 3) {   // a row of blocks, widened block by block
+                            int be = 0, bb = 0;
+                            lamina::dequant_block_info(j.type, be, bb);
+                            const uint8_t* row_src = src + (size_t) (r * (cols / be)) * (size_t) bb;
+                            for (int64_t b = 0; b < cols / be; ++b)
+                                lamina::dequantize_block(j.type, row_src + (size_t) b * (size_t) bb, row.data() + b * be);
+                            q8_0_row(row.data(), cols, qr, sr);
                             continue;
                         }
                         for (int64_t c = 0; c < cols; ++c) {
