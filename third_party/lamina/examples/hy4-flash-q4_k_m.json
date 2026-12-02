@@ -1,0 +1,30 @@
+{
+  "model": "../Lamina-data/models/hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf",
+  "gpu": [
+    "RTX 3090",
+    "auto"
+  ],
+  "args": {
+    "max-context": 524288,
+    "kv": "q8_0",
+    "drafts-per-step": 4,
+    "spec-min-p": 0.3
+  },
+  "cwd": ".",
+  "model_name": "hy4-flash-q4_k_m",
+  "port": 8086,
+  "sampling": {
+    "temperature": 0.9,
+    "top_p": 1.0,
+    "top_k": 64
+  },
+  "log": "./lamina-hy4-flash-q4_k_m.log",
+  "vision": {
+    "mmproj": "../Lamina-data/models/hy4-flash-Q4_K_M/mmproj-Hy4-flash-bf16.gguf",
+    "gpu": true,
+    "lend": true,
+    "threads": 16
+  },
+  "expert_profile_save": "./hy4-flash-q4_k_m-learned.bin",
+  "expert_profile_save_every": 1
+}

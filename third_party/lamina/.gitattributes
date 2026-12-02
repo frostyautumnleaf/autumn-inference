@@ -1,0 +1,12 @@
+# launchers keep their platform line endings wherever the repository is cloned
+*.sh text eol=lf
+*.bat text eol=crlf
+*.bat.example text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# the quant yardstick's text set: tokenized byte for byte (set.ids.json), never convert its line endings
+data/quant_quality/** -text
+
+# the license text is shipped and checked as LF text on every checkout
+LICENSE text eol=lf

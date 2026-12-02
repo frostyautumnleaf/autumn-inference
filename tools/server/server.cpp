@@ -16,7 +16,10 @@
 #include <algorithm>
 #include <atomic>
 #include <clocale>
+#include <cerrno>
+#include <cstring>
 #include <exception>
+#include <filesystem>
 #include <mutex>
 #include <signal.h>
 #include <thread> // for std::thread::hardware_concurrency
@@ -24,6 +27,9 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <process.h>
+#else
+#include <unistd.h>
 #endif
 
 static std::function<void(int)> shutdown_handler;
@@ -857,6 +863,127 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     GGML_ABORT("invalid server role");
 }
 
+// Lamina's own engine for Qwen3.5 / 3.6 / 3.8 (third_party/lamina): when its server is built beside this program, a Qwen model
+// file is served by it, with the options that mean the same there; this process is replaced. Without -DLLAMA_LAMINA_ENGINE=ON
+// there is no lamina-server and nothing changes. --engine llama keeps llama.cpp's engine.
+static std::string server_exe_dir(const char * argv0) {
+    std::error_code ec;
+#if !defined(_WIN32)
+    const auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec) {
+        return self.parent_path().string();
+    }
+#endif
+    return std::filesystem::absolute(argv0, ec).parent_path().string();
+}
+
+static std::string server_model_arch(const std::string & path) {
+    struct gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
+    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    if (!g) {
+        return "";
+    }
+    std::string arch;
+    const int64_t id = gguf_find_key(g, "general.architecture");
+    if (id >= 0 && gguf_get_kv_type(g, id) == GGUF_TYPE_STRING) {
+        arch = gguf_get_val_str(g, id);
+    }
+    gguf_free(g);
+    return arch;
+}
+
+// returns only if llama.cpp's engine is to serve (or on an error, after saying so)
+static void server_maybe_exec_lamina(const common_params & params, char ** argv) {
+    if (params.engine == "llama") {
+        return;
+    }
+    const bool forced = params.engine == "lamina";
+
+    std::error_code ec;
+    std::string exe = params.lamina_server;
+    if (exe.empty()) {
+        exe = (std::filesystem::path(server_exe_dir(argv[0])) / "lamina-server").string();
+    }
+    if (!std::filesystem::exists(exe, ec)) {
+        if (forced) {
+            SRV_ERR("--engine lamina: %s does not exist (build with -DLLAMA_LAMINA_ENGINE=ON, or name it with --lamina-server)\n", exe.c_str());
+            exit(1);
+        }
+        return;
+    }
+
+    const std::string & model = params.model.path;
+    const std::string arch = model.empty() ? "" : server_model_arch(model);
+    if (arch != "qwen35" && arch != "qwen35moe") {
+        if (forced) {
+            SRV_ERR("--engine lamina: '%s' is not a Qwen3.5 / 3.6 / 3.8 model file (architecture '%s'; a -hf model must be downloaded first)\n", model.c_str(), arch.c_str());
+            exit(1);
+        }
+        return;
+    }
+
+    // what only llama.cpp's engine does: auto keeps it
+    const bool llama_only =
+        !params.models_preset.empty() || params.embedding || !params.lora_adapters.empty() ||
+        !params.speculative.draft.mparams.empty() || params.arg_is_set("--spec-type") || params.arg_is_set("--cpu-moe") ||
+        params.arg_is_set("--n-cpu-moe") || params.arg_is_set("--override-tensor") || params.arg_is_set("-ot");
+    if (llama_only && !forced) {
+        return;
+    }
+
+    std::vector<std::string> args = { exe, "-m", model, "--host", params.hostnames.empty() ? "127.0.0.1" : params.hostnames.front(),
+                                      "--port", std::to_string(params.port) };
+    if (!params.api_keys.empty()) {
+        std::string keys;
+        for (const auto & k : params.api_keys) {
+            keys += (keys.empty() ? "" : ",") + k;
+        }
+        args.push_back("--api-key");
+        args.push_back(keys);
+    }
+    if (!params.mmproj.path.empty()) {
+        args.push_back("--mmproj");
+        args.push_back(params.mmproj.path);
+    }
+    if (params.arg_is_set("-np") || params.arg_is_set("--parallel")) {
+        args.push_back("--parallel");
+        args.push_back(std::to_string(params.n_parallel));
+    }
+    if (params.arg_is_set("-c") || params.arg_is_set("--ctx-size")) {
+        args.push_back("--max-context");
+        args.push_back(std::to_string(params.n_ctx));
+    }
+    if (params.arg_is_set("-ctk") || params.arg_is_set("--cache-type-k")) {
+        args.push_back("--kv");
+        args.push_back(params.cache_type_k == GGML_TYPE_Q8_0 ? "q8_0" : "fp16");
+    }
+    if (params.arg_is_set("-ub") || params.arg_is_set("--ubatch-size")) {
+        args.push_back("--prefill");
+        args.push_back(std::to_string(params.n_ubatch));
+    }
+    if (params.arg_is_set("--temp") || params.arg_is_set("--temperature")) {
+        args.push_back("--temperature");
+        args.push_back(std::to_string(params.sampling.temp));
+    }
+
+    SRV_INF("serving %s (%s) with Lamina's engine: %s\n", model.c_str(), arch.c_str(), exe.c_str());
+
+    std::vector<char *> cargs;
+    for (auto & a : args) {
+        cargs.push_back(a.data());
+    }
+    cargs.push_back(nullptr);
+#if defined(_WIN32)
+    _execv(exe.c_str(), cargs.data());
+#else
+    execv(exe.c_str(), cargs.data());
+#endif
+    SRV_ERR("failed to start %s: %s\n", exe.c_str(), strerror(errno));
+    if (forced) {
+        exit(1);
+    }
+}
+
 int llama_server(int argc, char ** argv) {
     server_role role;
 
@@ -879,6 +1006,8 @@ int llama_server(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
+
+    server_maybe_exec_lamina(params, argv);
 
     SRV_INF("%s", "initializing ...\n");
 

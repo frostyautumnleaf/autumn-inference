@@ -58,10 +58,29 @@ Parked conversations (Qwen3.5-4B, a 4.4K-token conversation, the RAM cache holdi
 the request then reads 4 tokens in 17 ms instead of 437 ms. `--draft-vocab 65536` on Qwen3.8-27B UD-Q2_K_XL: thinking 98 -> 111
 tokens/s, code 134 -> 149. The clock lock could only be tested up to its refusal (the development PC's user is not root).
 
+## Lamina's own Qwen engine
+
+`third_party/lamina` is Lamina's source (MIT, `third_party/lamina/LICENSE`), unchanged. Lamina's engines are not code that can be
+merged into llama.cpp's graphs, so it is built as the project it is, beside llama-server:
+
+```sh
+cmake -B build -DGGML_CUDA=ON -DLLAMA_LAMINA_ENGINE=ON     # needs the CUDA toolkit 13.0+, CMake 3.22+, an RTX 30 series card or newer
+cmake --build build -j --target llama-server lamina-engine
+```
+
+The first configure downloads the llama.cpp commit Lamina is built against (SHA-256 checked) into `build/lamina`; the programs
+`lamina-server` and `lamina` land in `build/bin` beside `llama-server`. `llama-server` then starts `lamina-server` in its own place
+(`exec`) for a Qwen3.5 / 3.6 / 3.8 model file (`--engine auto`, the default, when `lamina-server` is there), passing `-m`, `--host`,
+`--port`, `--api-key`, `--mmproj`, `-np`, `-c`, `-ctk`, `-ub` and `--temp` as the options Lamina has for them. Not passed: the rest
+of llama.cpp's options; `--engine lamina` forces it (Lamina's own options, `lamina-server --help`, can be given to `lamina-server` directly), `--engine llama`
+or any of `--spec-type`, `--cpu-moe`, `--n-cpu-moe`, `-ot`, `--lora`, `-md`, `--embedding` or a models preset keep llama.cpp's engine.
+`--lamina-server PATH` names another program. Written without building or running it: the launcher compiles with llama-server; the
+engine's own build and the options' mapping have not been tried here.
+
 ## Not ported
 
-- **Lamina's engines.** The per-model CUDA engines (Flash-Next's hyper-connections and indexer, Hy4-flash, Inkling 2, the
-  Qwen3.6 path) and their CUDA-graph windows with host-memory spin hand-offs: llama.cpp's graphs and scheduler do these jobs.
+- **Lamina's engines inside llama.cpp's graphs.** They are built beside it instead (above): the per-model CUDA engines with their
+  CUDA-graph windows and host-memory spin hand-offs cannot be merged into llama.cpp's graphs and scheduler.
 - **Multi-GPU expert tiers.** Lamina's tiers hold the experts after the main GPU's in line and compute them *in the same
   layer*, in parallel with the main GPU and the CPU. llama.cpp's MoE cache puts each layer's cache on the GPU that owns the
   layer (and adapts to the routing there), and its scheduler would have to split one MUL_MAT_ID over several GPUs to do the

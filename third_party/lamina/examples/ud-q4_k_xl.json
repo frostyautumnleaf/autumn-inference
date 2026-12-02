@@ -1,0 +1,32 @@
+{
+  "model": "../Lamina-data/models/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+  "gpu": [
+    "RTX 3090",
+    "auto"
+  ],
+  "args": {
+    "drafter": "../Lamina-data/mtp/Lamina-Qwen3.8-Flash-Next-MTP.gguf",
+    "kv": "int8",
+    "head-split": 0
+  },
+  "cwd": ".",
+  "model_name": "qwen3.8-flash-next-ud-q4_k_xl",
+  "port": 8082,
+  "sampling": {
+    "temperature": 0.7,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0
+  },
+  "log": "./lamina-ud-q4_k_xl.log",
+  "vision": {
+    "mmproj": "../Lamina-data/models/mmproj/mmproj-Qwen3.8-Flash-Next-Q8_0.gguf",
+    "gpu": true,
+    "lend": true,
+    "threads": 16,
+    "max_tokens": 1024
+  },
+  "expert_profile_save": "./ud-q4_k_xl-learned.bin",
+  "expert_profile_save_every": 1
+}

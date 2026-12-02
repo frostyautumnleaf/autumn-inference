@@ -1,0 +1,33 @@
+{
+  "model": "../Lamina-data/models/qwen38-27b-UD-Q6_K_M/Qwen3.8-27B-UD-Q6_K_M.gguf",
+  "gpu": [
+    "RTX 5070 Ti",
+    "auto"
+  ],
+  "args": {
+    "max-context": 262144,
+    "prefill": 1536,
+    "kv": "q8_0",
+    "drafts-per-step": 7,
+    "spec-min-p": 0.3,
+    "draft-vocab": 65536
+  },
+  "cwd": ".",
+  "model_name": "qwen3.8-27b-ud-q6_k_m",
+  "port": 8084,
+  "sampling": {
+    "temperature": 0.7,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0
+  },
+  "log": "./lamina-qwen38-27b-ud-q6_k_m.log",
+  "vision": {
+    "mmproj": "../Lamina-data/models/qwen38-27b-UD-Q6_K_M/mmproj-F16.gguf",
+    "gpu": true,
+    "lend": true,
+    "threads": 16,
+    "max_tokens": 1024
+  }
+}

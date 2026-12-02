@@ -1,0 +1,12 @@
+# Scrape a Lamina server's GET /metrics (Prometheus text, vLLM's names and lamina:*; docs/USING.md).
+# Prometheus asks for text/plain, so it gets the text format; the Monitor tab keeps the JSON.
+scrape_configs:
+  - job_name: lamina
+    metrics_path: /metrics
+    scrape_interval: 15s
+    # with an API key (the config's "api_key" or --api-key): sent as a bearer token
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/lamina-api-key
+    static_configs:
+      - targets: ["127.0.0.1:8081"]

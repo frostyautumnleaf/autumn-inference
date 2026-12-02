@@ -1,0 +1,32 @@
+{
+  "model": "../Lamina-data/models/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+  "gpu": [
+    "RTX 3090",
+    "auto"
+  ],
+  "args": {
+    "drafter": "../Lamina-data/mtp/Lamina-Qwen3.8-Flash-Next-MTP.gguf",
+    "kv": "k8v4",
+    "prompt-shift": 0.2
+  },
+  "cwd": ".",
+  "model_name": "qwen3.8-flash-next-iq3_s",
+  "port": 8081,
+  "sampling": {
+    "temperature": 0.7,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0
+  },
+  "log": "./lamina-iq3_s.log",
+  "vision": {
+    "mmproj": "../Lamina-data/models/mmproj/mmproj-Qwen3.8-Flash-Next-Q8_0.gguf",
+    "gpu": true,
+    "lend": true,
+    "threads": 16,
+    "max_tokens": 1024
+  },
+  "expert_profile_save": "./iq3_s-learned.bin",
+  "expert_profile_save_every": 1
+}

@@ -1,0 +1,58 @@
+# Generated, not source: deterministic build products of tools/ (see docs/).
+# tiny-qwen4exp.gguf is ~113 MB, over GitHub's 100 MB file limit -- regenerate with
+#   python tools/make_tiny_model.py
+bench/tiny-*.gguf
+bench/wide-*.gguf
+bench/micro/*.exe
+bench/micro/*.obj
+bench/micro/*.bin
+bench/micro/*.dll
+bench/micro/*.txt
+*.log
+build*/
+pack/
+logs/
+__pycache__/
+.pytest_cache/
+*.pyc
+
+# plan v0.3 P1 (repository hygiene, review E1): profiler captures and large diagnostic dumps stay out of git.
+*.nsys-rep
+
+# Pi harness metadata (local session state, not project source)
+*.sqlite
+*.npz
+*.occ1
+td.log
+
+# llama.cpp as the build downloads it (cmake/lamina_llama.cmake), with its lock, zip and unpack folder
+/third_party/llama.cpp*
+# the tools' Python environment (requirements.txt)
+/.venv/
+# what earlier versions' setup wrote in the clone; the build trees are build*/ above
+/third_party/stable-diffusion.cpp
+/third_party/*.zip
+/third_party/*.zip.part
+/lamina-*.json
+/lamina-*.log
+/run-*.bat
+/run-*.sh
+# the configs' learned expert profiles (expert_profile_save)
+/*-learned.bin
+# the web app's settings shared with other apps, written next to the config the server runs
+*.shared-settings.json
+# model data kept in the checkout
+/models/
+/packs/
+/mtp/
+
+# IDEs
+.vscode/
+.idea/
+.cursor/
+
+/.ccache/
+
+# .github/ci.py package; a release's programs (docs/SETUP.md, Release binaries)
+/dist/
+/bin/

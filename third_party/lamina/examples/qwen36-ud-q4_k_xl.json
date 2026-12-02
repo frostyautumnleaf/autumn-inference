@@ -1,0 +1,29 @@
+{
+  "model": "../Lamina-data/models/qwen36-UD-Q4_K_XL/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
+  "gpu": [
+    "RTX 3090",
+    "auto"
+  ],
+  "args": {
+    "max-context": 65536,
+    "drafts-per-step": 2
+  },
+  "cwd": ".",
+  "model_name": "qwen3.6-35b-a3b-ud-q4_k_xl",
+  "port": 8083,
+  "sampling": {
+    "temperature": 0.7,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0
+  },
+  "log": "./lamina-qwen36-ud-q4_k_xl.log",
+  "vision": {
+    "mmproj": "../Lamina-data/models/qwen36-UD-Q4_K_XL/mmproj-F16.gguf",
+    "gpu": true,
+    "lend": true,
+    "threads": 16,
+    "max_tokens": 1024
+  }
+}

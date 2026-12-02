@@ -1,0 +1,25 @@
+{
+  "model": "../Lamina-data/models/Inkling-2-Mini-UD-IQ4_XS/Inkling-2-Mini-UD-IQ4_XS.gguf",
+  "gpu": [
+    "RTX 3090",
+    "auto"
+  ],
+  "args": {},
+  "cwd": ".",
+  "model_name": "inkling-2-mini-ud-iq4_xs",
+  "port": 8087,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 64
+  },
+  "log": "./lamina-inkling2-mini-ud-iq4_xs.log",
+  "expert_profile_save": "./inkling2-mini-ud-iq4_xs-learned.bin",
+  "expert_profile_save_every": 1,
+  "vision": {
+    "mmproj": "../Lamina-data/models/Inkling-2-Mini-UD-IQ4_XS/mmproj-F32.gguf",
+    "gpu": true,
+    "lend": true,
+    "threads": 16
+  }
+}

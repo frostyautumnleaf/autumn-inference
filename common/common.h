@@ -509,6 +509,12 @@ struct common_params {
     // the inference settings of Lamina that are on by default: bigger prompt batches, an 8-bit KV cache, speculative
     // decoding (the model's MTP block and prompt lookup), a larger prompt cache; --no-lamina-defaults leaves them all out
     bool lamina_defaults = true;
+
+    // the engine that serves the model: "lamina" Lamina's own Qwen engine (third_party/lamina, built with
+    // -DLLAMA_LAMINA_ENGINE=ON, which llama-server starts in its place), "llama" this program, "auto" Lamina's for a Qwen3.5 / 3.6 / 3.8
+    // model file when its server is built beside llama-server and nothing asks for a llama.cpp-only feature
+    std::string engine = "auto";
+    std::string lamina_server; // the path of Lamina's server, default: lamina-server beside llama-server
     bool moe_cache_auto = false;    // a MoE model that does not fit the GPUs: its experts stay in RAM and the free VRAM is their cache (common_moe_cache_prepare)
     bool cache_type_lamina = false; // the KV cache types were set by those defaults: a context that cannot be created with them falls back to f16
 

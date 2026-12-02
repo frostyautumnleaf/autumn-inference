@@ -1,0 +1,1185 @@
+// src/prefill/prefill.cpp - see include/lamina/prefill/prefill.hpp.
+#include "lamina/prefill/prefill.hpp"
+
+#include "lamina/core/cuda_host.hpp"
+#include "lamina/core/layout.hpp"
+#include "lamina/kernels/cvec.hpp"
+#include "lamina/kernels/dequant_bf16.hpp"
+#include "lamina/kernels/kv_q4.hpp"
+#include "lamina/kernels/native_qsa_indexer.hpp"
+#include "lamina/kernels/native_ple_postops.hpp"
+#include "lamina/kernels/ngram.hpp"
+#include "lamina/kernels/qsa.hpp"
+#include "lamina/kernels/qsa_decode_attn.hpp"
+#include "lamina/kernels/qsa_select.hpp"
+#include "lamina/kernels/verify_kernels.hpp"
+#include "lamina/prefill/gemm.hpp"
+#include "lamina/prefill/kernels.hpp"
+#include "lamina/prefill/moe_mmq.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+#include <vector>
+
+namespace lamina::prefill {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+constexpr float EPS = 1e-6f;
+constexpr int64_t N = 2560, HC = 4, D = N * HC, LR = 320, K = 10, NE = 512;
+constexpr int64_t C = 10240, ZV = 6144, HV = 48;
+constexpr int64_t SUB = 2048;                 // tokens of a sub-chunk: everything but the routed experts
+constexpr int64_t SEL_BATCH = 256;            // queries per block-score launch
+// a hyper-connection read's up projection and mix in one kernel (gr_upmix) from this many tokens: bitwise the
+// product + gr_mix_r pair wherever the product keeps K whole (gr_upmix_parity: every count up to a sub-chunk's on an
+// RTX 3090 and an RTX 5070 Ti), and from here the faster of the two on both
+constexpr int64_t UPMIX_MIN = 512;
+// A layer's quantized projections, dequantized to FP16 once for all its sub-chunks: the PLE key, or the mixer's
+// (GDN: qkv, gate, out; QSA: q, k, v, out) and the shared expert's
+constexpr int64_t W16 = std::max(D * N, std::max(C + ZV + ZV, 12288 + 512 + 512 + ZV) * N + 3 * 640 * N);
+constexpr size_t GEMM_WS = 32u << 20;         // the products' scratch: the partial sums of a K split
+constexpr int GGML_Q8_0 = 8;
+
+// Bump allocation from a region; without one it only counts (bytes_needed).
+struct Alloc {
+    uint8_t* base = nullptr;
+    uint64_t cap = 0, used = 0;
+    bool ok = true;
+    template <typename T> T* take(size_t n) {
+        const uint64_t bytes = ((uint64_t) n * sizeof(T) + 256 + 255) & ~255ull;
+        T* p = base != nullptr ? (T*) (base + used) : nullptr;
+        used += bytes;
+        if (base != nullptr && used > cap) ok = false;
+        return p;
+    }
+};
+
+// The device buffers of one binding.
+struct Bufs {
+    uint16_t* w16 = nullptr;
+    uint16_t* hc16 = nullptr;   // a layer's hyper-connection down and up matrices without a BF16 copy, dequantized
+    void* gemm_ws = nullptr;
+    // the chunk's: residual stream, the MoE's input (FP16) and output, the FFN half's injection, routing, steps, PLE
+    // rows, the second GPU's sums and each helper's (FP16), its token ids
+    float *R = nullptr, *bo_moe = nullptr, *inj_f = nullptr, *w = nullptr, *ple_emb = nullptr;
+    uint16_t *mixed_h = nullptr, *sums = nullptr, *hsums[Prefill::kMaxHelpers] = {};
+    int32_t *ids = nullptr, *steps = nullptr, *tok = nullptr;
+    // a sub-chunk's: the mixer's BF16 input, its output, the mixer half's injection, a read's row scales
+    uint16_t* mixed_bf = nullptr;
+    float *bo = nullptr, *inj_a = nullptr, *rs = nullptr;
+    // the union: what one step needs at a time
+    float* emb = nullptr;
+    float *xn = nullptr, *lo = nullptr, *gated = nullptr;
+    uint16_t *xn16 = nullptr, *lo16 = nullptr;
+    float *ple_kp = nullptr, *ple_key = nullptr, *ple_q = nullptr, *ple_gated = nullptr;
+    float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *hbuf = nullptr, *y = nullptr;
+    uint16_t* y_h = nullptr;
+    float *Kc = nullptr, *Vc = nullptr, *Qf = nullptr, *q = nullptr, *idx_raw = nullptr, *q_idx = nullptr,
+          *attn = nullptr, *sel_scores = nullptr;
+    uint16_t* attn_h = nullptr;
+    int32_t* sel_ids = nullptr;
+    float *logits = nullptr, *sgate = nullptr, *sup = nullptr, *sg = nullptr;
+    uint16_t* sh_h = nullptr;
+    uint8_t* xq = nullptr;        // a dense projection's input rounded to q8_1 for MMQ
+    uint8_t* local = nullptr;     // this GPU's expert runner
+    uint64_t local_bytes = 0;
+};
+
+bool g_hc_q8 = false;   // set_hc_q8
+
+// Chunks of T tokens: the chunk-long buffers, the sub-chunk ones, then the union of the steps a layer takes one after
+// the other on the stream.  (Staging copies run ahead on a copy stream only while the routed experts run, after the
+// host has waited for the stream, and the stream waits for them before the next step.)
+Bufs layout(Alloc& a, int64_t T, int64_t cap, int64_t max_blocks, bool offload, int helpers) {
+    const size_t t = (size_t) T, p = (size_t) std::min(T, SUB);
+    Bufs b;
+    b.w16 = a.take<uint16_t>((size_t) W16);
+    if (g_hc_q8) b.hc16 = a.take<uint16_t>((size_t) (4 * LR * D));
+    b.gemm_ws = a.take<uint8_t>(GEMM_WS);
+    b.R = a.take<float>(t * D);
+    b.mixed_h = a.take<uint16_t>(t * N);
+    b.bo_moe = a.take<float>(t * N);
+    b.inj_f = a.take<float>(t * HC);
+    b.ids = a.take<int32_t>(t * K);
+    b.tok = a.take<int32_t>(t);
+    b.w = a.take<float>(t * K);
+    b.steps = a.take<int32_t>(t * lamina::kernels::kStepCount);
+    b.ple_emb = a.take<float>(t * N);
+    b.sums = offload ? a.take<uint16_t>(t * N) : nullptr;   // read by the next layer's sub-chunks
+    for (int h = 0; h < helpers; ++h) b.hsums[h] = a.take<uint16_t>(t * N);
+    b.mixed_bf = a.take<uint16_t>(p * N);
+    b.bo = a.take<float>(p * N);
+    b.inj_a = a.take<float>(p * HC);
+    b.rs = a.take<float>(p * HC);
+    b.xq = a.take<uint8_t>(mmq::q8_bytes((int64_t) p, ZV));   // the widest input: 6144
+    const uint64_t u0 = a.used;
+    uint64_t u1 = u0;
+    auto next = [&] { u1 = std::max(u1, a.used); a.used = u0; };
+    b.emb = a.take<float>(p * N);
+    next();   // the hyper-connection read
+    b.xn = a.take<float>(p * D); b.xn16 = a.take<uint16_t>(p * D); b.lo = a.take<float>(p * LR);
+    b.lo16 = a.take<uint16_t>(p * LR); b.gated = a.take<float>(p * D);
+    next();   // the PLE block
+    b.ple_kp = a.take<float>(p * D); b.ple_key = a.take<float>(p * D);
+    b.ple_q = a.take<float>(p * D); b.ple_gated = a.take<float>(p * D);
+    next();   // GDN
+    b.qkv = a.take<float>(p * C); b.z = a.take<float>(p * ZV); b.ab = a.take<float>(p * 2 * HV);
+    b.gate = a.take<float>(p * HV); b.beta = a.take<float>(p * HV); b.hbuf = a.take<float>(p * C);
+    b.y = a.take<float>(p * ZV); b.y_h = a.take<uint16_t>(p * ZV);
+    next();   // QSA
+    b.Kc = a.take<float>(p * 512); b.Vc = a.take<float>(p * 512); b.Qf = a.take<float>(p * 12288);
+    b.q = a.take<float>(p * ZV); b.idx_raw = a.take<float>(p * 128); b.q_idx = a.take<float>(p * 512);
+    b.attn = a.take<float>(p * ZV); b.attn_h = a.take<uint16_t>(p * ZV); b.sel_ids = a.take<int32_t>(p * (size_t) cap);
+    b.sel_scores = a.take<float>((size_t) SEL_BATCH * (size_t) max_blocks);
+    next();   // the router and the shared expert
+    b.logits = a.take<float>(p * NE); b.sgate = a.take<float>(p * 640); b.sup = a.take<float>(p * 640);
+    b.sh_h = a.take<uint16_t>(p * 640); b.sg = a.take<float>(p);
+    next();   // the routed experts
+    b.local_bytes = ExpertRunner::bytes_needed(T, NE, false, !offload);
+    b.local = a.take<uint8_t>(b.local_bytes);
+    next();
+    a.used = u1;
+    return b;
+}
+
+// K and V of T cells from pos0 ([T, 2, 256] each) into a state's pools, in its format (the decode append's arithmetic)
+void append_kv(const core::QsaState& st, const float* Kr, const float* Vr, int64_t T, int64_t pos0,
+               const lamina::kernels::QsaShapes& s, cudaStream_t cs) {
+    using lamina::kernels::kv_append_q4_rows;
+    switch (st.kv) {
+    case core::KvFormat::Q4:
+        kv_append_q4_rows(st.k_q4, st.k_q4s, st.v_q4, st.v_q4s, st.page_table, pos0, T, Kr, Vr, 512, s, cs);
+        break;
+    case core::KvFormat::K8V4:
+        kv_append(Kr, Vr, T, pos0, st.page_table, s.page_size, nullptr, nullptr, st.k_q, nullptr, st.k_scale, nullptr, cs,
+                  1);
+        kv_append_q4_rows(nullptr, nullptr, st.v_q4, st.v_q4s, st.page_table, pos0, T, Kr, Vr, 512, s, cs);
+        break;
+    default:
+        kv_append(Kr, Vr, T, pos0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
+                  st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, cs);
+    }
+}
+
+}  // namespace
+
+struct Prefill::Impl {
+    const core::WeightTable* wt = nullptr;
+    const core::ModelGeometry* g = nullptr;
+    core::SessionState* ss = nullptr;
+    core::ExpertSource* src = nullptr;
+    const core::ExpertCache* cache = nullptr;
+    const int32_t* host_res = nullptr;
+    ExpertRunner* offload = nullptr;
+    std::vector<ExpertRunner*> helpers;   // set_helpers: other GPUs' runners for the experts their caches hold
+    ExpertRunner local;
+    int64_t max_chunk = 0, T = 0;   // T: the chunk the buffers are bound for
+    lamina::kernels::QsaShapes s;
+    int64_t cap = 0, max_blocks = 0;
+    cudaStream_t cs = nullptr;
+    // the second GPU's share, a sub-chunk at a time: the input goes out on `xfer`, the sums come back on `xsum`
+    cudaStream_t xfer = nullptr, xsum = nullptr;
+    cudaEvent_t ev_mixed = nullptr, ev_routed = nullptr;   // ev_routed: a layer's routing is in host memory
+    std::vector<cudaEvent_t> ev_in, ev_piece;   // a sub-chunk's input is in host memory, its sums on this GPU
+    std::vector<int32_t> order;                 // per layer its experts, the likeliest first (set_order)
+    std::vector<uint32_t> routed;               // per layer and expert: the routed entries since clear_routed
+    Gemm gemm;
+    std::unique_ptr<mmq::Context> mmq;   // the dense projections of 2048+ rows (null: no MMQ in this build)
+    void* owned = nullptr;   // the buffers' own allocation (no region)
+    uint64_t owned_bytes = 0;
+    Bufs b;
+    std::vector<std::pair<const void*, const uint16_t*>> w16_have;   // this layer's dequantized weights
+    int64_t w16_used = 0;
+    int32_t* ids_host = nullptr;   // pinned [max_chunk, K]
+    float* w_host = nullptr;
+    std::vector<int32_t> steps_host, cnt, off, entry_of;
+    std::vector<int32_t> tok_host;   // a chunk's token ids, pageable (its copy is staged at once)
+    // this GPU's experts; the second GPU's, the tokens of the first half and of the second (run_layer's passes)
+    std::vector<int32_t> ex1, off1, src1, ex2[2], off2[2], src2[2];
+    struct Share {   // a helper's, its passes as the second GPU's
+        std::vector<int32_t> ex[2], off[2], src[2];
+        std::vector<float> w[2];
+    } hshare[Prefill::kMaxHelpers];
+    double shift = 0.0;              // set_shift
+    std::vector<uint8_t> shifted;    // per expert of the layer: held here, computed by the second GPU (set_shift)
+    std::vector<uint8_t> both;           // per expert of the layer: the second GPU's second pass reads it
+    std::vector<int32_t> kept;           // the experts both of its passes read, in the first one's order
+    std::vector<float> w1, w2[2];
+    // a chunk's PLE rows, read on a thread while the chunk before runs: two pinned buffers, their row indices
+    float* ple_host[2] = {};
+    std::vector<uint32_t> ple_rows[2];
+    // set_layers: the layers run here; the first stage's residual out (a sub-chunk written, then landed in host
+    // memory: the next chunk's embedding of that sub-chunk waits for it), the second stage's in
+    int64_t first = 0, last = -1;
+    SplitOut* out = nullptr;
+    std::vector<cudaEvent_t> ev_written, ev_out;
+    bool out_live = false;
+    int run_end = -1;   // set_run_end: what out_end is told of a chunk (-1: whether it ends this run() call)
+    std::vector<cudaEvent_t> in_ev;
+    bool fast_local = false;   // set_fast_link
+    // set_pacing: the sections of work queued on its GPU ahead of it (0: as fast as the host goes), an event a section
+    int pacing = 0;
+    std::vector<cudaEvent_t> pace_ev;
+    uint64_t pace_at = 0;
+    // set_checkpoint: the position and buffer the next run fills, its copies' stream, the event they wait for, and
+    // whether one failed
+    int64_t ck_pos = -1;
+    void* ck_host = nullptr;
+    cudaStream_t ck_s = nullptr;
+    cudaEvent_t ck_ev = nullptr;
+    bool ck_failed = false;
+};
+
+Prefill::Prefill() : impl_(new Impl) {}
+Prefill::~Prefill() {
+    if (!impl_) return;
+    Impl& m = *impl_;
+    if (m.cs) cudaStreamSynchronize(m.cs);
+    if (m.xfer) cudaStreamSynchronize(m.xfer);
+    if (m.xsum) cudaStreamSynchronize(m.xsum);
+    if (m.ck_s) cudaStreamSynchronize(m.ck_s);
+    if (m.ev_mixed) cudaEventDestroy(m.ev_mixed);
+    if (m.ev_routed) cudaEventDestroy(m.ev_routed);
+    if (m.ck_ev) cudaEventDestroy(m.ck_ev);
+    if (m.ck_s) cudaStreamDestroy(m.ck_s);
+    for (auto* v : {&m.ev_in, &m.ev_piece, &m.ev_written, &m.ev_out, &m.pace_ev})
+        for (cudaEvent_t e : *v) if (e) cudaEventDestroy(e);
+    if (m.xfer) cudaStreamDestroy(m.xfer);
+    if (m.xsum) cudaStreamDestroy(m.xsum);
+    for (float* h : m.ple_host) if (h) cudaFreeHost(h);
+    if (m.ids_host) cudaFreeHost(m.ids_host);
+    if (m.w_host) cudaFreeHost(m.w_host);
+    if (m.owned) cudaFree(m.owned);
+}
+
+bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,
+                   core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t max_chunk,
+                   void* stream, ExpertRunner* offload, std::string& err) {
+    Impl& m = *impl_;
+    m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res; m.offload = offload;
+    m.max_chunk = max_chunk; m.cs = (cudaStream_t) stream;
+    if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_expert != NE || ss.k != K) {
+        err = "prefill: geometry differs from the artifact's"; return false;
+    }
+    m.s = lamina::kernels::qsa_shapes(g);
+    m.cap = lamina::kernels::qsa_selection_width(lamina::kernels::kTopkMaxCells, m.s);
+    m.max_blocks = ss.qsa_states[0].max_cells / m.s.idx_block + 2;
+    m.ev_in.assign((size_t) ((max_chunk + SUB - 1) / SUB), nullptr);
+    m.ev_piece.assign(m.ev_in.size(), nullptr);
+    m.ev_written.assign(m.ev_in.size(), nullptr);
+    m.ev_out.assign(m.ev_in.size(), nullptr);
+    m.pace_ev.assign(m.pacing > 0 ? (size_t) m.pacing + 2 : 0, nullptr);
+    bool pieces = true;
+    for (auto* v : {&m.ev_in, &m.ev_piece, &m.ev_written, &m.ev_out, &m.pace_ev})
+        for (cudaEvent_t& e : *v)
+            pieces = pieces && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
+    if (!pieces || cudaStreamCreateWithFlags(&m.xfer, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&m.xsum, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&m.ck_s, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&m.ck_ev, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&m.ev_mixed, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&m.ev_routed, cudaEventDisableTiming) != cudaSuccess ||
+        cudaHostAlloc((void**) &m.ids_host, (size_t) max_chunk * K * 4, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &m.w_host, (size_t) max_chunk * K * 4, cudaHostAllocDefault) != cudaSuccess) {
+        err = "prefill: streams, events and pinned routing buffers";
+        return false;
+    }
+    const size_t T = (size_t) max_chunk;
+    m.steps_host.resize(T * lamina::kernels::kStepCount);
+    m.routed.assign((size_t) (g.n_layers * NE), 0);
+    m.cnt.resize(NE);
+    m.off.resize(NE + 1);
+    m.entry_of.resize(T * K);
+    for (int i = 0; i < 2 && m.first <= 1; ++i) {   // (a second stage never runs the PLE block: set_layers first)
+        m.ple_rows[i].resize(T * lamina::kernels::PLE_N_HEADS);
+        if (cudaHostAlloc((void**) &m.ple_host[i], T * N * 4, cudaHostAllocDefault) != cudaSuccess) {
+            err = "prefill: pinned PLE row buffers";
+            return false;
+        }
+    }
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (mmq::built()) m.mmq = std::make_unique<mmq::Context>();
+    m.gemm.init(stream);
+    return m.local.init(dev, dev, stream, src, cache, host_res, NE, max_chunk, offload == nullptr, err);
+}
+
+void set_hc_q8(bool on) { g_hc_q8 = on; }
+
+void Prefill::set_order(std::vector<int32_t> order) { impl_->order = std::move(order); }
+void Prefill::set_shift(double fraction) { impl_->shift = std::min(1.0, std::max(0.0, fraction)); }
+void Prefill::set_helpers(const std::vector<ExpertRunner*>& helpers) {
+    Impl& m = *impl_;
+    m.helpers.assign(helpers.begin(), helpers.begin() + std::min<size_t>(helpers.size(), (size_t) kMaxHelpers));
+    // one host copy of the input for every runner on another GPU
+    uint16_t* in = m.offload ? m.offload->host_input() : m.helpers.empty() ? nullptr : m.helpers[0]->host_input();
+    for (ExpertRunner* h : m.helpers) h->set_host_input(in);
+}
+const std::vector<uint32_t>& Prefill::routed() const { return impl_->routed; }
+void Prefill::clear_routed() { std::fill(impl_->routed.begin(), impl_->routed.end(), 0u); }
+void Prefill::add_routed(const std::vector<uint32_t>& counts) {
+    std::vector<uint32_t>& r = impl_->routed;
+    for (size_t i = 0; i < r.size() && i < counts.size(); ++i) r[i] += counts[i];
+}
+void Prefill::set_layers(int64_t first, int64_t last, SplitOut* out) {
+    Impl& m = *impl_;
+    m.first = first;
+    m.last = last;
+    m.out = out;
+    m.out_live = false;
+}
+void Prefill::set_pacing(int sections) { impl_->pacing = std::max(0, sections); }
+void Prefill::set_checkpoint(int64_t pos, void* host) {
+    Impl& m = *impl_;
+    m.ck_pos = host != nullptr ? pos : -1;
+    m.ck_host = host;
+    m.ck_failed = false;
+}
+bool Prefill::checkpoint_wait() {
+    Impl& m = *impl_;
+    const bool ok = !m.ck_failed && cudaStreamSynchronize(m.ck_s) == cudaSuccess;
+    m.ck_host = nullptr;
+    m.ck_pos = -1;
+    return ok;
+}
+void Prefill::set_fast_link(bool on) {
+    impl_->fast_local = on;
+    impl_->local.set_fast_link(on);
+}
+float* Prefill::residual() const { return impl_->b.R; }
+void Prefill::set_in_events(const cudaEvent_t* ev, int64_t n) { impl_->in_ev.assign(ev, ev + n); }
+void Prefill::set_run_end(bool run_end) { impl_->run_end = run_end ? 1 : 0; }
+cudaEvent_t Prefill::out_done(int64_t k) const {
+    const Impl& m = *impl_;
+    return m.out_live && k >= 0 && (size_t) k < m.ev_out.size() ? m.ev_out[(size_t) k] : nullptr;
+}
+
+uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool offload,
+                               int helpers) {
+    const lamina::kernels::QsaShapes s = lamina::kernels::qsa_shapes(g);
+    Alloc a;
+    layout(a, chunk, lamina::kernels::qsa_selection_width(lamina::kernels::kTopkMaxCells, s),
+           ss.qsa_states[0].max_cells / s.idx_block + 2, offload, std::min(helpers, kMaxHelpers));
+    return a.used;
+}
+
+uint64_t Prefill::bytes_for(int64_t chunk) const {
+    const Impl& m = *impl_;
+    Alloc a;
+    layout(a, chunk, m.cap, m.max_blocks, m.offload != nullptr, (int) m.helpers.size());   // as bind carves them
+    return a.used + (m.offload == nullptr ? m.local.prefetch_area(chunk, nullptr) : 0);
+}
+
+bool Prefill::bind(void* region, uint64_t bytes, int64_t chunk, std::string& err) {
+    Impl& m = *impl_;
+    if (region == nullptr) {   // its own buffers, allocated once for the longest chunk, carved for this one
+        if (m.owned == nullptr) {
+            // (with room for every helper: set_helpers may come after the first bind)
+            const uint64_t need = bytes_needed(*m.g, *m.ss, m.max_chunk, m.offload != nullptr, kMaxHelpers);
+            if (cudaMalloc(&m.owned, need) != cudaSuccess) {
+                m.owned = nullptr;
+                err = "prefill: " + std::to_string(need >> 20) + " MiB of device buffers";
+                return false;
+            }
+            m.owned_bytes = need;
+        }
+        region = m.owned;
+        bytes = m.owned_bytes;
+    }
+    if (chunk <= 0 || chunk > m.max_chunk) {
+        err = "prefill: a chunk of " + std::to_string(chunk) + " tokens (set up for " + std::to_string(m.max_chunk) + ")";
+        return false;
+    }
+    Alloc a;
+    a.base = (uint8_t*) region;
+    a.cap = bytes;
+    m.b = layout(a, chunk, m.cap, m.max_blocks, m.offload != nullptr, (int) m.helpers.size());
+    if (!a.ok) {
+        err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
+        return false;
+    }
+    m.gemm.set_buffers(nullptr, 0, m.b.gemm_ws, GEMM_WS);
+    // the rest of a lent region takes this GPU's prefetched experts (outside the union: copies run beside the steps)
+    const bool area = region != m.owned && bytes > a.used;
+    if (!m.local.bind(m.b.local, m.b.local_bytes, chunk, err, area ? (uint8_t*) region + a.used : nullptr,
+                      area ? bytes - a.used : 0))
+        return false;
+    m.T = chunk;
+    return true;
+}
+
+namespace {
+
+const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::string& err) {
+    const core::WeightRef* r = v.get(suffix);
+    if (!r) err = v.name(suffix) + " is missing";
+    return r;
+}
+// `data`: the weights in BF16 when the table holds none (null: its own)
+bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
+               std::string& err, int64_t ldy = 0, const uint16_t* data = nullptr) {
+    if (data == nullptr) data = (const uint16_t*) w->data;
+    if (w->kind != core::WeightKind::Bf16InF32 || !data) {
+        err = "prefill: " + name + " is not a resident BF16 tensor";
+        return false;
+    }
+    gm.bf16(X, data, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy);
+    return true;
+}
+
+}  // namespace
+
+bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+    Impl& m = *impl_;
+    const Bufs& b = m.b;
+    const core::ModelGeometry& g = *m.g;
+    core::SessionState& ss = *m.ss;
+    const lamina::kernels::QsaShapes& s = m.s;
+    constexpr int64_t SC = lamina::kernels::kStepCount;
+    if (m.T <= 0) { err = "prefill: no buffers bound"; return false; }
+    const auto t_start = Clock::now();
+    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+    // Y[T, rows] = X . W^T for a quantized W [rows, cols]: dequantized at its first use in the layer
+    auto w16 = [&](int type, const void* blocks, int64_t rows, int64_t cols) -> const uint16_t* {
+        for (const auto& [k, p] : m.w16_have)
+            if (k == blocks) return p;
+        if (m.w16_used + rows * cols > W16) return nullptr;
+        uint16_t* p = b.w16 + m.w16_used;
+        lamina::kernels::dequant_f16(type, blocks, 0, rows, cols, p, m.cs);
+        m.w16_used += (rows * cols + 127) / 128 * 128;
+        m.w16_have.emplace_back(blocks, p);
+        return p;
+    };
+    auto native_proj = [&](const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
+                           std::string& e) {
+        // a matrix of 2048+ rows: its GGUF blocks on the int8 tensor cores (MMQ, the input rounded to q8_1), faster
+        // than the FP16 product on its dequantized copy; smaller ones lose
+        if (m.mmq && w->native_data && w->ne1 >= 2048 && w->ne0 <= ZV && mmq::supported(w->native_type)) {
+            mmq::quantize_f16(X, nullptr, b.xq, w->native_type, w->ne0, w->ne0, T, m.cs);
+            m.mmq->run_dense(w->native_data, w->native_type, w->ne1, w->ne0, b.xq, T, Y, w->ne1, m.cs);
+            return true;
+        }
+        const uint16_t* W = w->native_data ? w16(w->native_type, w->native_data, w->ne1, w->ne0) : nullptr;
+        if (W == nullptr) {
+            e = "prefill: " + name + (w->native_data ? " does not fit the dequantization buffer"
+                                                     : " has no native GGUF blocks (run with --native)");
+            return false;
+        }
+        m.gemm.f16(X, W, Y, T, w->ne1, w->ne0);
+        return true;
+    };
+    auto new_layer = [&] {
+        m.w16_have.clear();
+        m.w16_used = 0;
+    };
+    // --prefill-profile: an event at the start of each section; the time to the next event is charged to it
+    std::vector<std::pair<int, cudaEvent_t>> ev;
+    // set_pacing: at each section, until the GPU has started the section `pacing` sections back; the copies ahead of a
+    // local runner with an x16 link go out meanwhile.  (Work queued on a GPU under WDDM is handed to it as the host
+    // calls the driver, in submission order whatever the stream: what another stage queues on that GPU after a long
+    // queue of these waits for all of it.)
+    bool paced_ok = true;
+    auto pace = [&]() {
+        if (m.pacing <= 0 || !paced_ok) return;
+        const size_t nev = m.pace_ev.size();
+        cudaEventRecord(m.pace_ev[(size_t) (m.pace_at++ % nev)], m.cs);
+        if (m.pace_at <= (uint64_t) m.pacing) return;
+        const cudaEvent_t wait = m.pace_ev[(size_t) ((m.pace_at - 1 - (uint64_t) m.pacing) % nev)];
+        for (;;) {
+            const cudaError_t q = cudaEventQuery(wait);
+            if (q == cudaSuccess) return;
+            if (q != cudaErrorNotReady) {
+                err = std::string("prefill: ") + cudaGetErrorString(q);
+                paced_ok = false;
+                return;
+            }
+            if (m.fast_local && m.local.prefetch_left() && m.local.prefetch_pending() < 2) {
+                if (!m.local.prefetch_next(err)) { paced_ok = false; return; }
+            } else {
+                std::this_thread::yield();
+            }
+        }
+    };
+    m.local.set_pace(m.pacing > 0 ? std::function<bool()>([&] { pace(); return paced_ok; }) : nullptr);
+    struct ClearPace {
+        ExpertRunner& r;
+        ~ClearPace() { r.set_pace(nullptr); }
+    } clear_pace{m.local};
+    auto mark = [&](int section) {
+        pace();
+        if (!profile) return;
+        cudaEvent_t e;
+        cudaEventCreate(&e);
+        cudaEventRecord(e, m.cs);
+        ev.push_back({section, e});
+    };
+
+    // The MTP draft layer's K/V over a chunk's cells: its input norms and projections (e = fc_embedding(rms(the
+    // embedding of the token at t + 1)), h = fc_hidden(rms(R_t)) per stream, h + e on every stream), the attention
+    // hyper-connection read, then K (normed and rotated) and V into its cells, from the window's first cell on.  The
+    // chunk's buffers are free once its last layer is done; its residual rows are normed in place.
+    // set_layers: [L0, L1) here; the draft layer's K/V with the last layer
+    const int64_t L0 = m.first, L1 = m.last < 0 ? g.n_layers : m.last;
+    core::MtpDrafter* const drafter = L1 == g.n_layers ? draft : nullptr;
+    const core::MtpPromptKv dk = drafter == nullptr ? core::MtpPromptKv{} : draft_kv ? *draft_kv : drafter->prompt_kv();
+    if (drafter != nullptr && (!dk.norm_emb || !dk.norm_hidden || !dk.fc_emb || !dk.fc_hidden || !dk.hc_norm ||
+                               !dk.hc_down || !dk.hc_up || !dk.k_proj || !dk.v_proj || !dk.k_norm || !dk.kv)) {
+        err = "prefill: a draft layer weight is missing";
+        return false;
+    }
+    auto draft_pass = [&](const int64_t* toks, int64_t T, int64_t p0) -> bool {
+        const int64_t from = std::clamp<int64_t>(dk.first_cell - p0, 0, T);
+        if (from == T) return true;
+        mark(kPsDraft);
+        new_layer();
+        const uint16_t *We = w16(GGML_Q8_0, dk.fc_emb, N, N), *Wh = w16(GGML_Q8_0, dk.fc_hidden, N, N),
+                       *Wk = w16(GGML_Q8_0, dk.k_proj, 512, N), *Wv = w16(GGML_Q8_0, dk.v_proj, 512, N);
+        if (!We || !Wh || !Wk || !Wv) {
+            err = "prefill: the draft layer's projections do not fit the dequantization buffer";
+            return false;
+        }
+        for (int64_t t = from; t < T; ++t) m.ids_host[t - from] = (int32_t) toks[t + 1];
+        cudaMemcpyAsync(b.ids, m.ids_host, (size_t) (T - from) * 4, cudaMemcpyHostToDevice, m.cs);
+        const core::QsaState& st = *dk.kv;
+        for (int64_t t0 = from; t0 < T; t0 += SUB) {
+            const int64_t P = std::min(SUB, T - t0), pp = p0 + t0;
+            float* R = b.R + t0 * D;
+            if (!core::embed_rows(*m.wt, g, b.ids + (t0 - from), P, b.emb, m.cs, err)) return false;
+            rms_rows(b.emb, dk.norm_emb, P, N, N, EPS, m.cs);
+            to_f16(b.emb, b.mixed_h, P * N, m.cs);
+            m.gemm.f16(b.mixed_h, We, b.bo, P, N, N);
+            rms_rows(R, dk.norm_hidden, P, D, D, EPS, m.cs);
+            to_f16(R, b.xn16, P * D, m.cs);
+            m.gemm.f16(b.xn16, Wh, b.gated, P * HC, N, N);
+            lamina::kernels::add_streams_broadcast(b.gated, b.bo, b.gated, N, (int) HC, (int) P, m.cs);
+            gr_norm(b.gated, dk.hc_norm, EPS, b.xn, b.xn16, P, m.cs);
+            m.gemm.bf16(b.xn16, dk.hc_down, b.lo, P, LR, D);
+            gr_silu(b.lo, b.lo16, P, m.cs);
+            m.gemm.bf16(b.lo16, dk.hc_up, b.gated, P, D, LR);
+            gr_mix(b.xn, b.gated, nullptr, nullptr, P, m.cs, b.mixed_h);
+            m.gemm.f16(b.mixed_h, Wk, b.Kc, P, 512, N);
+            m.gemm.f16(b.mixed_h, Wv, b.Vc, P, 512, N);
+            rms_rows(b.Kc, dk.k_norm, P * 2, 256, 256, EPS, m.cs);
+            rope(b.Kc, P, 2, 256, 512, pp, lamina::kernels::rope_scaling(), m.cs);
+            append_kv(st, b.Kc, b.Vc, P, pp, s, m.cs);
+        }
+        return true;
+    };
+
+    // ---- a chunk's PLE rows (one batched SSD request) on a thread: the first chunk's while its layer 0 runs, each
+    // next chunk's while the one before runs; waited for before the PLE block at layer 1
+    struct PleRead {
+        std::thread th;
+        bool ok = true;
+        std::string err;
+        bool wait(std::string& e) {
+            if (th.joinable()) th.join();
+            if (!ok) e = err;
+            return ok;
+        }
+        ~PleRead() { if (th.joinable()) th.join(); }
+    } ple_read;
+    int32_t pa[2] = {prev[0], prev[1]};   // the rows' tokens before the next chunk to read
+    int ple_cur = 0;
+    auto ple_start = [&](int64_t c, int buf) {
+        const int64_t Tc = std::min(m.T, n - c);
+        uint32_t* rows = m.ple_rows[buf].data();
+        for (int64_t t = 0; t < Tc; ++t) {
+            const int32_t tok = (int32_t) tokens[c + t];
+            lamina::kernels::ngram_rows(&tok, pa, 1, ss.ple.consts, rows + t * lamina::kernels::PLE_N_HEADS);
+            pa[0] = pa[1];
+            pa[1] = tok;
+        }
+        ple_read.ok = true;
+        ple_read.th = std::thread([&m, &ss, &ple_read, rows, Tc, out = m.ple_host[buf]] {
+            ple_read.ok = ss.ple.table->gather_batch(rows, (size_t) Tc, out, ple_read.err);
+        });
+    };
+    const bool ple_on = ss.ple.ready() && L0 <= 1 && 1 < L1;
+    if (ple_on && n > 0) ple_start(0, 0);
+    if (L0 > 0 && (int64_t) m.in_ev.size() < (std::min(m.T, n) + SUB - 1) / SUB) {
+        err = "prefill: the second stage's residual has no events";
+        return false;
+    }
+
+    static const bool trace = std::getenv("LAMINA_TRACE") != nullptr;
+    processed_ = 0;
+    stopped_ = false;
+    int64_t c0 = 0;
+    for (; c0 < n; c0 += m.T) {
+        if (should_stop && should_stop()) break;   // the chunks before stay: `prev` and the state hold them
+        if (trace) { std::fprintf(stderr, "lamina trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
+        const int64_t T = std::min(m.T, n - c0), p0 = pos0 + c0;
+        ++stats_.chunks;
+        // ---- a sub-chunk's residual before the first layer here reads it: the embeddings broadcast to the four
+        // streams (once the last chunk's rows there have gone out to the second stage), or the first stage's rows
+        auto residual_in = [&](int64_t t0, int64_t P) -> bool {
+            if (L0 > 0) {
+                cudaStreamWaitEvent(m.cs, m.in_ev[(size_t) (t0 / SUB)], 0);
+                return true;
+            }
+            if (m.out_live) cudaStreamWaitEvent(m.cs, m.ev_out[(size_t) (t0 / SUB)], 0);
+            // the sub-chunk's rows in one gather (a launch a token took 117 ms of the 3090 a 16K prompt), a picture's
+            // rows copied over theirs
+            if (!core::embed_rows(*m.wt, g, b.tok + t0, P, b.emb, m.cs, err)) return false;
+            if (embd_rows)
+                for (int64_t t = t0; t < t0 + P; ++t)
+                    if (const float* row = embd_rows[p0 + t];
+                        row && cudaMemcpyAsync(b.emb + (t - t0) * N, row, (size_t) N * 4, cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+                        err = "prefill: the image embedding upload failed";
+                        return false;
+                    }
+            gr_broadcast(b.emb, b.R + t0 * D, P, m.cs);
+            return true;
+        };
+        // ---- the QSA step records of every position in the chunk
+        for (int64_t t = 0; t < T; ++t) lamina::kernels::qsa_step_fill(m.steps_host.data() + t * SC, p0 + t, s);
+        cudaMemcpyAsync(b.steps, m.steps_host.data(), (size_t) T * SC * 4, cudaMemcpyHostToDevice, m.cs);
+        if (L0 == 0) {   // the chunk's token ids for its embeddings (a picture's positions any valid id: overwritten)
+            m.tok_host.resize((size_t) T);
+            for (int64_t t = 0; t < T; ++t) {
+                const bool image = embd_rows && embd_rows[p0 + t];
+                if (!image && tokens[c0 + t] < 0) { err = "prefill: a negative token id"; return false; }
+                m.tok_host[(size_t) t] = image ? 0 : (int32_t) tokens[c0 + t];
+            }
+            cudaMemcpyAsync(b.tok, m.tok_host.data(), (size_t) T * 4, cudaMemcpyHostToDevice, m.cs);   // pageable: staged now
+        }
+
+        // ---- a layer's FFN write, deferred to the sub-chunk that reads its rows next: the second GPU's sums come back
+        // a sub-chunk at a time while this GPU works on the sub-chunks before (with `norm`, the next read's norm in
+        // the same pass)
+        bool pending = false;
+        const float* pending_cv = nullptr;   // that layer's control vector (core/control_vector.hpp): after the write
+        auto ffn_write = [&](int64_t t0, int64_t P, const float* norm) {
+            const uint16_t* part = nullptr;
+            float *R = b.R + t0 * D, *bo = b.bo_moe + t0 * N, *inj = b.inj_f + t0 * HC;
+            if (m.offload || !m.helpers.empty()) {
+                cudaStreamWaitEvent(m.cs, m.ev_piece[(size_t) (t0 / SUB)], 0);
+                if (m.offload) part = b.sums + t0 * N;
+                for (size_t h = 0; h < m.helpers.size(); ++h) add_f16(bo, b.hsums[h] + t0 * N, P * N, m.cs);
+            }
+            if (pending_cv != nullptr) {
+                lamina::kernels::CvecRows r;
+                r.R = R; r.T = P; r.n_embd = N; r.hc = HC;
+                r.bo = bo; r.partial = part; r.inj = inj; r.inj_ld = HC;
+                r.w_norm = norm; r.eps = EPS; r.rs = b.rs; r.xn16 = b.xn16;
+                try {
+                    lamina::kernels::cvec_apply(r, pending_cv, m.cs);
+                } catch (const std::exception& e) {
+                    err = std::string("prefill control vector: ") + e.what();
+                    return false;
+                }
+            } else if (norm) {
+                gr_write_norm_rs(R, bo, inj, HC, norm, EPS, b.rs, b.xn16, P, m.cs, part);
+            } else {
+                gr_write(R, bo, inj, HC, P, m.cs, part);
+            }
+            return true;
+        };
+        int64_t qsa_index = 0, gdn_index = 0;   // from L0: the session state holds the layers from L0 on
+        for (int64_t l = L0; l < L1; ++l) {
+            if (on_progress)
+                on_progress(((double) c0 + (double) T * (double) (l - L0) / (double) (L1 - L0)) / (double) n);
+            const core::LayerView v(*m.wt, l);
+            const bool qsa = core::is_qsa_layer(g, l);
+            new_layer();
+            // the experts this GPU's cache lacks stream to the second GPU (or here): the likeliest are copied ahead
+            // while the dense steps run (the second GPU's a piece at a time, below)
+            ExpertRunner* const streamer = m.offload ? m.offload : &m.local;
+            // --prompt-shift: the likeliest of the experts held here go to the second GPU as well, those with a copy
+            // in RAM to stream there (not the ones --vram-pin-gib keeps only in this GPU's VRAM)
+            m.shifted.assign((size_t) NE, 0);
+            if (m.offload && m.shift > 0 && T >= ExpertRunner::kShiftMinTokens && m.host_res && m.cache) {
+                int64_t held = 0;
+                for (int32_t e = 0; e < NE; ++e) held += m.host_res[(size_t) l * NE + e] >= 0;
+                int64_t k = (int64_t) (m.shift * (double) held);
+                for (int32_t i = 0; i < NE && k > 0; ++i) {
+                    const int32_t e = m.order.empty() ? i : m.order[(size_t) l * NE + i];
+                    if (m.host_res[(size_t) l * NE + e] >= 0 && (m.src == nullptr || m.src->in_ram(l, e))) {
+                        m.shifted[(size_t) e] = 1;
+                        --k;
+                    }
+                }
+            }
+            auto helper_of = [&](int32_t e) -> int {   // the helper whose cache holds it, or -1
+                for (size_t h = 0; h < m.helpers.size(); ++h)
+                    if (m.helpers[h]->holds(l, e)) return (int) h;
+                return -1;
+            };
+            m.ex1.clear();
+            for (int32_t i = 0; i < NE; ++i) {
+                const int32_t e = m.order.empty() ? i : m.order[(size_t) l * NE + i];
+                const bool held = m.host_res && m.cache && m.host_res[(size_t) l * NE + e] >= 0 && !m.shifted[(size_t) e];
+                if (!held && (m.shifted[(size_t) e] || helper_of(e) < 0)) m.ex1.push_back(e);
+            }
+            if (!streamer->prefetch_begin(l, T, m.ex1, err)) return false;
+            mark(kPsPle);
+            // ---- the PLE block at layer 1: the key and value projections, then the decode path's per-token
+            // arithmetic (the conv reads the previous tokens' normalized rows)
+            if (l == 1 && ple_on) {
+                // the chunk's rows, then the next chunk's read on the thread (the other buffer)
+                const auto tp = Clock::now();
+                if (!ple_read.wait(err)) return false;
+                cudaMemcpyAsync(b.ple_emb, m.ple_host[ple_cur], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.cs);
+                if (c0 + T < n) ple_start(c0 + T, 1 - ple_cur);
+                ple_cur = 1 - ple_cur;
+                stats_.ms_ple += core::ms_since(tp);
+                const lamina::kernels::PleWeights& pw = ss.ple.w;
+                for (int64_t t0 = 0; t0 < T; t0 += SUB) {
+                    const int64_t P = std::min(SUB, T - t0);
+                    if (pending && !ffn_write(t0, P, nullptr)) return false;
+                    const float* ple_emb = b.ple_emb + t0 * N;
+                    to_bf16(ple_emb, b.mixed_bf, P * N, m.cs);
+                    if (pw.key_bf16 != nullptr) {
+                        m.gemm.bf16(b.mixed_bf, pw.key_bf16, b.ple_kp, P, D, N);
+                    } else if (const uint16_t* W = pw.key_native_data ? w16(pw.key_native_type, pw.key_native_data, D, N)
+                                                                      : nullptr) {
+                        to_f16(ple_emb, b.mixed_h, P * N, m.cs);
+                        m.gemm.f16(b.mixed_h, W, b.ple_kp, P, D, N);
+                    } else {
+                        err = "prefill: the PLE key has neither a BF16 nor a native GGUF form (run with --native)";
+                        return false;
+                    }
+                    m.gemm.bf16(b.mixed_bf, pw.value_bf16, b.bo, P, N, N);
+                    try {
+                        lamina::kernels::native_ple_postops_tokens(
+                            b.ple_kp, b.R + t0 * D, b.bo, ss.ple.hist, pw,
+                            {b.ple_key, b.ple_q, b.inj_a, b.ple_gated, b.ple_q, b.R + t0 * D}, (int) P, m.cs);
+                    } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
+                }
+                pending = false;
+                new_layer();
+            }
+            const core::WeightRef *wr = nullptr, *wgi = nullptr, *wsg = nullptr, *wsu = nullptr, *wsd = nullptr;
+            if (!(wr = need(v, "ffn_gate_inp.weight", err)) || !(wgi = need(v, "ffn_gate_inp_shexp.weight", err)) ||
+                !(wsg = need(v, "ffn_gate_shexp.weight", err)) || !(wsu = need(v, "ffn_up_shexp.weight", err)) ||
+                !(wsd = need(v, "ffn_down_shexp.weight", err)))
+                return false;
+            if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
+            // the hyper-connection matrices kept only in 8 bits, in BF16 for this layer
+            const uint16_t* hc16[2][2] = {};   // [half][down, up]
+            for (int h = 0; h < 2; ++h)
+                for (int k = 0; k < 2; ++k) {
+                    const core::WeightRef* w = v.get((std::string(h == 0 ? "hc_attn_" : "hc_ffn_") +
+                                                      (k == 0 ? "down.weight" : "up.weight")).c_str());
+                    if (w != nullptr && w->data == nullptr && w->hc_codes != nullptr) {
+                        uint16_t* dst = b.hc16 + (size_t) (2 * h + k) * LR * D;
+                        q8_to_bf16(w->hc_codes, w->hc_scales, w->ne0 * w->ne1, dst, m.cs);
+                        hc16[h][k] = dst;
+                    }
+                }
+            // ================ per sub-chunk: the mixer half, then the FFN half up to the routing ================
+            for (int64_t t0 = 0; t0 < T; t0 += SUB) {
+                const int64_t P = std::min(SUB, T - t0), pp = p0 + t0;
+                uint16_t* mixed_h = b.mixed_h + t0 * N;
+                if (l == L0 && !residual_in(t0, P)) return false;
+                for (int half = 0; half < 2; ++half) {
+                    mark(half == 0 ? kPsHcRead : kPsHcFfn);
+                    // ---- the hyper-connection read of this half (the FFN half's norm came with the mixer's write)
+                    const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
+                    const std::string sn = std::string(pre) + "norm.weight", sd = std::string(pre) + "down.weight",
+                                      su = std::string(pre) + "up.weight", si = std::string(pre) + "inject.weight";
+                    const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
+                                          *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
+                    if (!wn || !wd || !wu || !wi) return false;
+                    float* inj = half == 0 ? b.inj_a : b.inj_f + t0 * HC;
+                    if (half == 0 && pending) {
+                        mark(kPsCombine);
+                        if (!ffn_write(t0, P, (const float*) wn->data)) return false;
+                        mark(kPsHcRead);
+                    } else if (half == 0) {
+                        gr_norm_rs(b.R + t0 * D, (const float*) wn->data, EPS, b.rs, b.xn16, P, m.cs);
+                    }
+                    if (!bf16_proj(m.gemm, wd, b.xn16, b.lo, P, sd, err, 0, hc16[half][0])) return false;
+                    gr_silu(b.lo, b.lo16, P, m.cs);
+                    if (!bf16_proj(m.gemm, wi, b.xn16, inj, P, si, err)) return false;
+                    const uint16_t* wu16 = hc16[half][1] ? hc16[half][1] : (const uint16_t*) wu->data;
+                    if (P >= UPMIX_MIN && wu->kind == core::WeightKind::Bf16InF32 && wu16 != nullptr) {
+                        gr_upmix(b.lo16, wu16, b.R + t0 * D, b.rs, (const float*) wn->data, nullptr, b.mixed_bf, P, m.cs,
+                                 mixed_h);
+                    } else {
+                        if (!bf16_proj(m.gemm, wu, b.lo16, b.gated, P, su, err, 0, hc16[half][1])) return false;
+                        gr_mix_r(b.R + t0 * D, b.rs, (const float*) wn->data, b.gated, nullptr, b.mixed_bf, P, m.cs,
+                                 mixed_h);
+                    }
+                    if (half == 1) break;
+
+                    if (!qsa) {
+                        // ======================= GDN =======================
+                        const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
+                                              *wo = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),
+                                              *wb = need(v, "ssm_beta.weight", err), *wc = need(v, "ssm_conv1d.weight", err),
+                                              *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
+                                              *wsa = need(v, "ssm_a", err);
+                        if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
+                        mark(kPsGdn);
+                        float* state = ss.gdn_state + (size_t) gdn_index * gdn_floats;
+                        float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        if (!native_proj(wqkv, mixed_h, b.qkv, P, v.name("attn_qkv.weight"), err)) return false;
+                        if (!native_proj(wg, mixed_h, b.z, P, v.name("attn_gate.weight"), err)) return false;
+                        if (!bf16_proj(m.gemm, wa, b.mixed_bf, b.ab, P, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
+                        if (!bf16_proj(m.gemm, wb, b.mixed_bf, b.ab + HV, P, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
+                        gdn_gates(b.ab, (const float*) wdt->data, (const float*) wsa->data, b.gate, b.beta, P, m.cs);
+                        mark(kPsGdnConv);
+                        gdn_conv(conv, b.qkv, (const float*) wc->data, b.hbuf, P, EPS, m.cs);
+                        mark(kPsGdnScan);
+                        gdn_scan(state, b.hbuf, b.gate, b.beta, b.y, P, m.cs);
+                        mark(kPsGdnNorm);
+                        gdn_out_norm(b.y, b.z, (const float*) wnm->data, EPS, b.y_h, P, m.cs);
+                        mark(kPsGdnOut);
+                        if (!native_proj(wo, b.y_h, b.bo, P, v.name("ssm_out.weight"), err)) return false;
+                    } else {
+                        // ======================= QSA =======================
+                        const core::QsaState& st = ss.qsa_states[qsa_index];
+                        const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
+                                              *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
+                                              *wik = need(v, "indexer.k_proj.weight", err),
+                                              *wiq = need(v, "indexer.q_proj.weight", err),
+                                              *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
+                                              *wiqn = need(v, "indexer.q_norm.weight", err),
+                                              *wikn = need(v, "indexer.k_norm.weight", err);
+                        if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+                        const int32_t* steps = b.steps + t0 * SC;
+                        mark(kPsQsaProj);
+                        if (!native_proj(wk, mixed_h, b.Kc, P, v.name("attn_k.weight"), err)) return false;
+                        if (!native_proj(wv, mixed_h, b.Vc, P, v.name("attn_v.weight"), err)) return false;
+                        if (!native_proj(wq, mixed_h, b.Qf, P, v.name("attn_q.weight"), err)) return false;
+                        if (!bf16_proj(m.gemm, wik, b.mixed_bf, b.idx_raw, P, v.name("indexer.k_proj.weight"), err)) return false;
+                        if (!bf16_proj(m.gemm, wiq, b.mixed_bf, b.q_idx, P, v.name("indexer.q_proj.weight"), err)) return false;
+                        rms_rows(b.Kc, (const float*) wkn->data, P * 2, 256, 256, EPS, m.cs);
+                        rope(b.Kc, P, 2, 256, 512, pp, lamina::kernels::rope_scaling(), m.cs);
+                        append_kv(st, b.Kc, b.Vc, P, pp, s, m.cs);
+                        split_q(b.Qf, b.q, P, m.cs);
+                        rms_rows(b.q, (const float*) wqn->data, P * 24, 256, 256, EPS, m.cs);
+                        rope(b.q, P, 24, 256, 6144, pp, lamina::kernels::rope_scaling(), m.cs);
+                        rms_rows(b.q_idx, (const float*) wiqn->data, P * 4, 128, 128, EPS, m.cs);
+                        rope(b.q_idx, P, 4, 128, 512, pp, lamina::kernels::rope_scaling(), m.cs);
+                        // the indexer appends of the sub-chunk; then scores + selection for many queries at once:
+                        // a query reads completed blocks (final once completed) and `dead` for its own tail block
+                        const lamina::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        mark(kPsQsaIndexer);
+                        try {
+                            lamina::kernels::native_qsa_indexer_append_multi(
+                                b.idx_raw, steps + lamina::kernels::kStepPos, (int) SC, (int) P, 0,
+                                (const float*) wikn->data, EPS, ib, s, st.max_cells, lamina::kernels::rope_scaling(), m.cs);
+                        } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
+                        mark(kPsQsaScores);
+                        for (int64_t q0 = 0; q0 < P; q0 += SEL_BATCH) {
+                            const int64_t nb = std::min(SEL_BATCH, P - q0);
+                            // the batch's last query has completed the most blocks
+                            const int64_t grid_blocks =
+                                m.steps_host[(size_t) (t0 + q0 + nb - 1) * SC + lamina::kernels::kStepNBid] + 1;
+                            lamina::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, b.q_idx + q0 * 512, steps + q0 * SC,
+                                                              nb, m.max_blocks, s, b.sel_scores, m.cs, grid_blocks);
+                            lamina::kernels::qsa_block_topk(b.sel_scores, steps + q0 * SC, nb, m.max_blocks, m.cap, s,
+                                                            b.sel_ids + q0 * m.cap, m.cs);
+                        }
+                        const lamina::kernels::QsaAttnPools pools = core::qsa_attn_pools(st);
+                        mark(kPsQsaAttn);
+                        lamina::kernels::qsa_prefill_attn(b.q, pools, b.sel_ids, steps, m.cap, s, b.attn, P, m.cs);
+                        mark(kPsQsaOut);
+                        gate_attn(b.attn, b.Qf, b.attn_h, P, m.cs);
+                        if (!native_proj(wo, b.attn_h, b.bo, P, v.name("attn_output.weight"), err)) return false;
+                    }
+                    // ---- the hyper-connection write of the mixer half, with the FFN half's norm
+                    mark(kPsHcFfn);
+                    const core::WeightRef* wfn = need(v, "hc_ffn_norm.weight", err);
+                    if (!wfn) return false;
+                    gr_write_norm_rs(b.R + t0 * D, b.bo, b.inj_a, HC, (const float*) wfn->data, EPS, b.rs, b.xn16, P,
+                                     m.cs);
+                }
+                // ---- the FFN half's input is ready: its trip to the other GPUs starts here (one host copy)
+                if (m.offload || !m.helpers.empty()) {
+                    cudaEventRecord(m.ev_mixed, m.cs);
+                    cudaStreamWaitEvent(m.xfer, m.ev_mixed, 0);
+                    cudaMemcpyAsync((m.offload ? m.offload : m.helpers[0])->host_input() + t0 * N, mixed_h,
+                                    (size_t) P * N * 2, cudaMemcpyDeviceToHost, m.xfer);
+                    cudaEventRecord(m.ev_in[(size_t) (t0 / SUB)], m.xfer);   // on to the other GPUs below
+                }
+                // ---- the router, and the shared expert (its gated output starts the MoE sum)
+                mark(kPsRouter);
+                if (!bf16_proj(m.gemm, wr, b.mixed_bf, b.logits, P, v.name("ffn_gate_inp.weight"), err)) return false;
+                route(b.logits, b.ids + t0 * K, b.w + t0 * K, P, m.cs);
+                if (!native_proj(wsg, mixed_h, b.sgate, P, v.name("ffn_gate_shexp.weight"), err)) return false;
+                if (!native_proj(wsu, mixed_h, b.sup, P, v.name("ffn_up_shexp.weight"), err)) return false;
+                swiglu_pair(b.sgate, b.sup, b.sh_h, P, m.cs);
+                if (!native_proj(wsd, b.sh_h, b.bo_moe + t0 * N, P, v.name("ffn_down_shexp.weight"), err)) return false;
+                m.gemm.bf16(b.mixed_bf, (const uint16_t*) wgi->data, b.sg, P, 1, N);
+                moe_shared_gate(b.bo_moe + t0 * N, b.sg, P, m.cs);
+                cudaMemcpyAsync(m.ids_host + t0 * K, b.ids + t0 * K, (size_t) P * K * 4, cudaMemcpyDeviceToHost, m.cs);
+                cudaMemcpyAsync(m.w_host + t0 * K, b.w + t0 * K, (size_t) P * K * 4, cudaMemcpyDeviceToHost, m.cs);
+            }
+            pending = false;
+            if (!qsa) ++gdn_index;
+            else ++qsa_index;
+            // ---- until the routing is in host memory: each sub-chunk's input on to the other GPUs once it is in host
+            // memory (queued ahead, its copy would hold up that GPU's copy engine, which runs copies in submission
+            // order, whatever their stream), and the copies ahead, at most two pieces queued.  The last sub-chunk's
+            // input lands there ~1 ms after the routing (a 2K-token sub-chunk's 10 MB over this GPU's x4 link): the
+            // experts are queued below without waiting for it, but for the passes that read it
+            cudaEventRecord(m.ev_routed, m.cs);
+            const int64_t n_sub = (T + SUB - 1) / SUB;
+            int64_t k_in = m.offload || !m.helpers.empty() ? 0 : n_sub;
+            cudaError_t in_err = cudaSuccess;
+            auto stage_inputs = [&] {
+                while (k_in < n_sub) {
+                    const cudaError_t q = cudaEventQuery(m.ev_in[(size_t) k_in]);
+                    if (q != cudaSuccess) {
+                        if (q != cudaErrorNotReady) in_err = q;
+                        return;
+                    }
+                    const int64_t rows = std::min(SUB, T - k_in * SUB);
+                    if (m.offload) m.offload->stage_input(k_in * SUB, rows, m.ev_in[(size_t) k_in]);
+                    for (ExpertRunner* h : m.helpers) h->stage_input(k_in * SUB, rows, m.ev_in[(size_t) k_in]);
+                    ++k_in;
+                }
+            };
+            for (;;) {
+                stage_inputs();
+                const cudaError_t r = cudaEventQuery(m.ev_routed);
+                if (r != cudaErrorNotReady || in_err != cudaSuccess)
+                    break;   // done, or an error the synchronization below reports
+                if (streamer->prefetch_left() && streamer->prefetch_pending() < 2) {
+                    if (!streamer->prefetch_next(err)) return false;
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+            // a local runner with an x16 link (a second stage) has all of its copies ahead out before its experts are
+            // queued: their batches would stream the rest behind waits, which hold up every copy queued after them on
+            // its GPU's copy engine (the first stage's too)
+            while (m.fast_local && streamer->prefetch_left()) {
+                if (streamer->prefetch_pending() < 2) {
+                    if (!streamer->prefetch_next(err)) return false;
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+            if (!paced_ok) return false;
+            // ================ the routed experts of the whole chunk ================
+            if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            mark(kPsExperts);
+            // group the (token, k) entries by expert: this GPU takes the experts its cache holds (all of them without
+            // a second GPU), the second GPU the others
+            std::fill(m.cnt.begin(), m.cnt.end(), 0);
+            for (int64_t i = 0; i < T * K; ++i) {
+                const int32_t e = m.ids_host[i];
+                if (e < 0 || e >= NE) { err = "prefill: routed id out of range"; return false; }
+                ++m.cnt[(size_t) e];
+            }
+            for (int32_t e = 0; e < NE; ++e) m.routed[(size_t) l * NE + (size_t) e] += (uint32_t) m.cnt[(size_t) e];
+            m.off[0] = 0;
+            for (int64_t e = 0; e < NE; ++e) m.off[(size_t) e + 1] = m.off[(size_t) e] + m.cnt[(size_t) e];
+            {
+                std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
+                for (int64_t i = 0; i < T * K; ++i) m.entry_of[(size_t) fill[(size_t) m.ids_host[i]]++] = (int32_t) i;
+            }
+            // the second GPU's share in two passes split at a sub-chunk boundary, each sending its half's sums back
+            // as it ends: this GPU starts the next layer's first sub-chunks on the first half's while the second
+            // GPU computes the second (an expert's entries are in token order)
+            const int64_t th = std::min(T, (((T + SUB - 1) / SUB + 1) / 2) * SUB);
+            m.ex1.clear();
+            m.src1.clear();
+            m.w1.clear();
+            m.off1.assign(1, 0);
+            for (int h = 0; h < 2; ++h) {
+                m.ex2[h].clear();
+                m.src2[h].clear();
+                m.w2[h].clear();
+                m.off2[h].assign(1, 0);
+                for (Impl::Share& sh : m.hshare) {
+                    sh.ex[h].clear();
+                    sh.src[h].clear();
+                    sh.w[h].clear();
+                    sh.off[h].assign(1, 0);
+                }
+            }
+            // the experts by their row count, most first, where a second GPU takes the experts this one lacks or
+            // this one copies most of its streamed experts ahead over an x16 link (a second stage): a batch of
+            // consecutive ones (experts.cpp) is then of experts of a size, and MMQ's tile width, which the batch's
+            // largest sets, fits them all (the products' GPU time 15-43% below id order's, mmq_expert_bench --dump;
+            // a token's experts add up in this order).  A main GPU alone keeps id order: there a batch mixes resident
+            // and streamed experts, so the copies into one staging slot overlap the products of the other, while by
+            // row count the resident ones, the most used, come first (its 16K IQ3_S prompt +2.6%)
+            std::vector<int32_t> by_rows((size_t) NE);
+            for (int32_t e = 0; e < NE; ++e) by_rows[(size_t) e] = e;
+            if (m.offload || m.fast_local)
+                std::stable_sort(by_rows.begin(), by_rows.end(),
+                                 [&](int32_t x, int32_t y) { return m.cnt[(size_t) x] > m.cnt[(size_t) y]; });
+            for (const int32_t e : by_rows) {
+                if (m.cnt[(size_t) e] == 0) continue;
+                // held here: this GPU's; else the second GPU's where its cache holds it, else a helper's that does,
+                // else it streams (to the second GPU, or here without one)
+                const bool held = m.host_res && m.cache && m.host_res[(size_t) l * NE + e] >= 0 && !m.shifted[(size_t) e];
+                const int hp = held || m.shifted[(size_t) e] || (m.offload && m.offload->holds(l, e)) ? -1 : helper_of(e);
+                const bool here = hp < 0 && (!m.offload || held);
+                for (int h = 0; h < (here ? 1 : 2); ++h) {
+                    Impl::Share* const sh = hp >= 0 ? &m.hshare[hp] : nullptr;
+                    std::vector<int32_t>& ex = here ? m.ex1 : sh ? sh->ex[h] : m.ex2[h];
+                    std::vector<int32_t>& of = here ? m.off1 : sh ? sh->off[h] : m.off2[h];
+                    std::vector<int32_t>& sr = here ? m.src1 : sh ? sh->src[h] : m.src2[h];
+                    std::vector<float>& wv = here ? m.w1 : sh ? sh->w[h] : m.w2[h];
+                    const size_t n0 = sr.size();
+                    for (int32_t p = m.off[(size_t) e]; p < m.off[(size_t) e + 1]; ++p) {
+                        const int32_t i = m.entry_of[(size_t) p], t = i / (int32_t) K;
+                        if (!here && (t >= th) != (h == 1)) continue;
+                        sr.push_back(t);
+                        wv.push_back(m.w_host[i]);
+                    }
+                    if (sr.size() == n0) continue;
+                    ex.push_back(e);
+                    of.push_back((int32_t) sr.size());
+                }
+            }
+            auto helpers_run = [&](int pass, int64_t t_begin, int64_t t_end) -> bool {
+                for (size_t h = 0; h < m.helpers.size(); ++h) {
+                    const Impl::Share& sh = m.hshare[h];
+                    if (!m.helpers[h]->run_layer(l, T, t_begin, t_end, sh.ex[pass], sh.off[pass], sh.src[pass], sh.w[pass],
+                                                 SUB, nullptr, nullptr, err))
+                        return false;
+                }
+                return true;
+            };
+            // the experts both of the second GPU's passes read: the first pass's staging copies them into its
+            // copy-ahead area where it has room, and the second reads them there (staged, each pass copied them:
+            // UD-Q4_K_XL's parts of 3K and 4K tokens 16% and 9% sooner)
+            if (m.offload && th < T) {
+                m.both.assign((size_t) NE, 0);
+                for (const int32_t e : m.ex2[1]) m.both[(size_t) e] = 1;
+                m.kept.clear();
+                for (const int32_t e : m.ex2[0])
+                    if (m.both[(size_t) e]) m.kept.push_back(e);
+                m.offload->keep_for_pass(m.kept);
+            }
+            // the first pass where its sub-chunks' inputs have gone out (a part of more than one sub-chunk), this GPU's
+            // experts, the rest as the last inputs land
+            bool pass0 = false;
+            auto run_pass0 = [&]() -> bool {
+                pass0 = true;
+                return (!m.offload || m.offload->run_layer(l, T, 0, th, m.ex2[0], m.off2[0], m.src2[0], m.w2[0], SUB,
+                                                           nullptr, nullptr, err)) &&
+                       helpers_run(0, 0, th);
+            };
+            const int64_t sub0 = (th + SUB - 1) / SUB;   // the sub-chunks the first pass reads
+            stage_inputs();
+            if (k_in >= sub0 && !run_pass0()) return false;
+            if (!m.local.run_layer(l, T, 0, T, m.ex1, m.off1, m.src1, m.w1, SUB, b.mixed_h, b.bo_moe, err)) return false;
+            for (stage_inputs(); k_in < n_sub && in_err == cudaSuccess; stage_inputs()) {
+                if (!pass0 && k_in >= sub0 && !run_pass0()) return false;
+                std::this_thread::yield();
+            }
+            if (in_err != cudaSuccess) {
+                err = std::string("prefill: ") + cudaGetErrorString(in_err);
+                return false;
+            }
+            if (!pass0 && !run_pass0()) return false;
+            if (m.offload && th < T &&
+                !m.offload->run_layer(l, T, th, T, m.ex2[1], m.off2[1], m.src2[1], m.w2[1], SUB, nullptr, nullptr, err))
+                return false;
+            if (th < T && !helpers_run(1, th, T)) return false;
+            // ---- the MoE output (+ the other GPUs' sums) goes into the residual stream as the next layer reads it
+            if (m.offload || !m.helpers.empty()) {
+                for (int64_t t0 = 0; t0 < T; t0 += SUB) {
+                    const size_t bytes = (size_t) std::min(SUB, T - t0) * N * 2;
+                    if (m.offload) {
+                        cudaStreamWaitEvent(m.xsum, m.offload->piece_done(t0 / SUB), 0);
+                        cudaMemcpyAsync(b.sums + t0 * N, m.offload->host_sum() + t0 * N, bytes, cudaMemcpyHostToDevice,
+                                        m.xsum);
+                    }
+                    for (size_t h = 0; h < m.helpers.size(); ++h) {
+                        cudaStreamWaitEvent(m.xsum, m.helpers[h]->piece_done(t0 / SUB), 0);
+                        cudaMemcpyAsync(b.hsums[h] + t0 * N, m.helpers[h]->host_sum() + t0 * N, bytes,
+                                        cudaMemcpyHostToDevice, m.xsum);
+                    }
+                    cudaEventRecord(m.ev_piece[(size_t) (t0 / SUB)], m.xsum);
+                }
+            }
+            // ---- set_checkpoint: the run's last chunk is through this layer's mixer half, whose state the
+            // checkpoint holds, and the layer's inputs have left: its part goes out behind this GPU's work so far
+            if (m.ck_host != nullptr && c0 + T >= n && pos0 + n == m.ck_pos) {
+                cudaEventRecord(m.ck_ev, m.cs);
+                cudaStreamWaitEvent(m.ck_s, m.ck_ev, 0);
+                if (!core::session_ckpt_queue_layers(ss, g, m.ck_pos, m.ck_host, m.ck_s, l, l + 1, L0))
+                    m.ck_failed = true;
+            }
+            pending = true;
+            const core::WeightRef* cv = v.get("cvec");
+            pending_cv = cv != nullptr ? (const float*) cv->data : nullptr;
+        }
+        // the last layer's write; a first stage's residual then goes out a sub-chunk at a time
+        mark(kPsCombine);
+        float* host_out = nullptr;
+        if (m.out != nullptr && (host_out = m.out->out_begin(err)) == nullptr) return false;
+        for (int64_t t0 = 0; t0 < T; t0 += SUB) {
+            const int64_t P = std::min(SUB, T - t0);
+            if (!ffn_write(t0, P, nullptr)) return false;
+            if (host_out == nullptr) continue;
+            const size_t k = (size_t) (t0 / SUB);
+            cudaEventRecord(m.ev_written[k], m.cs);
+            cudaStreamWaitEvent(m.xfer, m.ev_written[k], 0);
+            cudaMemcpyAsync(host_out + t0 * D, b.R + t0 * D, (size_t) P * D * 4, cudaMemcpyDeviceToHost, m.xfer);
+            cudaEventRecord(m.ev_out[k], m.xfer);
+        }
+        if (host_out != nullptr) {
+            m.out_live = true;
+            if (!m.out->out_end(tokens + c0, T, p0, m.ev_out.data(), SUB, m.run_end >= 0 ? m.run_end != 0 : c0 + T >= n,
+                                err))
+                return false;
+        }
+        if (on_final && L1 == g.n_layers) on_final(b.R, T, p0, m.cs);
+        if (drafter != nullptr && !draft_pass(tokens + c0, T, p0)) return false;
+        if (profile) {
+            mark(kPsPle);
+            cudaEventSynchronize(ev.back().second);
+            for (size_t i = 0; i + 1 < ev.size(); ++i) {
+                float ms = 0;
+                cudaEventElapsedTime(&ms, ev[i].second, ev[i + 1].second);
+                stats_.ms_section[ev[i].first] += ms;
+            }
+            for (auto& e : ev) cudaEventDestroy(e.second);
+            ev.clear();
+        }
+        stats_.tokens += T;
+        for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
+    }
+    ss.ple_prev[0] = prev[0];
+    ss.ple_prev[1] = prev[1];
+    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+        err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    stats_.experts_streamed = m.local.experts_streamed;
+    stats_.experts_prefetched = m.local.experts_prefetched;
+    stats_.experts_resident = m.local.experts_resident;
+    stats_.ms_experts_host = m.local.ms_host;
+    stats_.ms_total += core::ms_since(t_start);
+    processed_ = std::min(c0, n);
+    if (c0 < n) {
+        err = "cancelled";
+        stopped_ = true;
+        return false;
+    }
+    return true;
+}
+
+const char* prefill_section_name(int section) {
+    static const char* const names[kPsCount] = {
+        "PLE block", "HC read (mixer)", "GDN projections", "GDN conv", "GDN recurrence", "GDN output norm",
+        "GDN output projection",
+        "QSA projections, norms, KV", "QSA indexer appends",
+        "QSA block scores + top-k", "QSA attention", "QSA gate + output", "HC write + HC read (FFN)",
+        "router, shared expert", "grouping, experts", "combine + HC write", "draft layer K/V"};
+    return section >= 0 && section < kPsCount ? names[section] : "?";
+}
+
+}  // namespace lamina::prefill

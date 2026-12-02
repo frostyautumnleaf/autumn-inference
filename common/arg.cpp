@@ -4338,6 +4338,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_LOOKUP_MAX"));
     add_opt(common_arg(
+        {"--engine"}, "{auto,llama,lamina}",
+        "the engine that serves the model: lamina starts Lamina's own Qwen engine (lamina-server, built with -DLLAMA_LAMINA_ENGINE=ON) in place of this program, llama stays here, auto picks lamina for a Qwen3.5 / 3.6 / 3.8 model file when lamina-server is built beside llama-server (default: auto)",
+        [](common_params & params, const std::string & value) {
+            if (value != "auto" && value != "llama" && value != "lamina") {
+                throw std::invalid_argument("invalid value, must be one of: auto, llama, lamina");
+            }
+            params.engine = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENGINE"));
+    add_opt(common_arg(
+        {"--lamina-server"}, "PATH",
+        "the lamina-server program (default: lamina-server beside llama-server)",
+        [](common_params & params, const std::string & value) {
+            params.lamina_server = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_LAMINA_SERVER"));
+    add_opt(common_arg(
         {"--gpu-clocks"}, "MIN-MAX[/MEM]",
         "lock the GPU's graphics clocks (and memory clock) in MHz through NVML while the server works, e.g. 1395-2100/9751 (Lamina's card setting `clocks`); needs administrator rights (default: the driver's)",
         [](common_params & params, const std::string & value) {

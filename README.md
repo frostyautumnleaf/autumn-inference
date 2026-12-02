@@ -64,9 +64,15 @@ In `llama-server`. An option you give always wins over its default.
 
 `--no-lamina-defaults` (or `LLAMA_ARG_LAMINA_DEFAULTS=0`) restores llama.cpp's own behaviour for all of them.
 
+## Lamina's own Qwen engine
+
+`third_party/lamina` is Lamina's source. Build it beside llama-server with `-DLLAMA_LAMINA_ENGINE=ON` (CUDA toolkit 13+, an RTX 30
+series card or newer) and `llama-server` serves Qwen3.5 / 3.6 / 3.8 model files with it (`--engine auto|llama|lamina`). See
+[docs/lamina.md](docs/lamina.md#laminas-own-qwen-engine). It is not built or tried by default.
+
 ## What is not from Lamina
 
-Lamina's per-model CUDA engines, its multi-GPU expert tiers with adaptive swapping and two-stage prompts (both need several GPUs
+Lamina's other model engines (Flash-Next, Hy4-flash, Inkling 2), its multi-GPU expert tiers with adaptive swapping and two-stage prompts (both need several GPUs
 to run or check), the retrained draft layer (a model file) and its Gyro-L quant types are not part of this fork; llama.cpp's own
 graphs, scheduler and MoE cache do those jobs. [docs/lamina.md](docs/lamina.md) says what was ported, how it was measured and why
 the rest was left out.
