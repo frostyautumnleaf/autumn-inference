@@ -4,6 +4,7 @@
 #include "llama.h"
 #include "speculative.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <string>
@@ -14,7 +15,48 @@
 #undef NDEBUG
 #include <cassert>
 
+// the layer a GPU gets from a tensor split, as llama_model::load_tensors gives it (full offload, the output layer counted)
+static int split_dev_of(const float * ts, int n_dev, int n_layer, int il) {
+    std::vector<float> splits(ts, ts + n_dev);
+    float sum = 0.0f;
+    for (auto & x : splits) {
+        sum += x;
+        x = sum;
+    }
+    for (auto & x : splits) {
+        x /= sum;
+    }
+    return (int) (std::upper_bound(splits.begin(), splits.end(), float(il)/(n_layer + 1)) - splits.begin());
+}
+
+static void test_prompt_split(void) {
+    std::string err;
+    float ts[128] = {0};
+    // 2 GPUs, the layers from 26 on run on the second
+    assert(common_prompt_split_tensor_split("26", 48, 2, ts, err));
+    for (int il = 0; il <= 48; ++il) {
+        assert(split_dev_of(ts, 2, 48, il) == (il < 26 ? 0 : 1));
+    }
+    // 3 GPUs: L,M
+    assert(common_prompt_split_tensor_split("17,35", 48, 3, ts, err));
+    for (int il = 0; il <= 48; ++il) {
+        assert(split_dev_of(ts, 3, 48, il) == (il < 17 ? 0 : il < 35 ? 1 : 2));
+    }
+    // 3 GPUs and one boundary: the rest is shared by the other two
+    assert(common_prompt_split_tensor_split("24", 48, 3, ts, err));
+    for (int il = 0; il <= 48; ++il) {
+        assert(split_dev_of(ts, 3, 48, il) == (il < 24 ? 0 : il < 36 ? 1 : 2));
+    }
+    // errors
+    assert(!common_prompt_split_tensor_split("0", 48, 2, ts, err));
+    assert(!common_prompt_split_tensor_split("48", 48, 2, ts, err));
+    assert(!common_prompt_split_tensor_split("30,20", 48, 3, ts, err));
+    assert(!common_prompt_split_tensor_split("10,20", 48, 2, ts, err));
+    assert(!common_prompt_split_tensor_split("x", 48, 2, ts, err));
+}
+
 static void test(void) {
+    test_prompt_split();
     common_params params;
 
     auto assert_output_limits = [](int32_t n_batch, int32_t n_parallel, int32_t n_draft,

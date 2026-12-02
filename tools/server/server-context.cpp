@@ -1240,6 +1240,9 @@ private:
 
         params_base = params;
 
+        // Lamina's two-stage prompts, where --prompt-split asks for them
+        common_params_apply_prompt_split(params_base);
+
         // Lamina's inference settings, on by default (see common_params_apply_lamina_defaults)
         common_params_apply_lamina_defaults(params_base);
 

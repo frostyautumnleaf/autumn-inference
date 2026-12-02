@@ -510,6 +510,12 @@ struct common_params {
     // decoding (the model's MTP block and prompt lookup), a larger prompt cache; --no-lamina-defaults leaves them all out
     bool lamina_defaults = true;
 
+    // Lamina's two-stage prompts (--prompt-split L[,M]): the layers from L on (and from M on) run on the next GPU, so that while one GPU runs the later
+    // layers of a prompt's micro-batch the other runs the earlier layers of the next one (llama.cpp's pipeline parallelism, with the split where you say)
+    std::string prompt_split;          // "L" or "L,M": the first layer of the second and of the third GPU (empty: the split of --tensor-split)
+    int32_t     prompt_split_from = 0; // a prompt of this many tokens or more that fits one micro-batch is read as two (0: off)
+    int32_t     prompt_tiers      = 1; // the GPUs after the first that compute prompt experts (taken for Lamina's engine; llama.cpp's layers run where they are)
+
     // the engine that serves the model: "lamina" Lamina's own Qwen engine (third_party/lamina, built with
     // -DLLAMA_LAMINA_ENGINE=ON, which llama-server starts in its place), "llama" this program, "auto" Lamina's for a Qwen3.5 / 3.6 / 3.8
     // model file when its server is built beside llama-server and nothing asks for a llama.cpp-only feature
@@ -1095,6 +1101,13 @@ using common_init_result_ptr = std::unique_ptr<common_init_result>;
 // context cannot be created with it), 16 context checkpoints a slot, a prompt cache in RAM of up to 16 GiB, and the
 // speculative decoding of common_speculative_apply_defaults; called by the server before it loads a model
 void common_params_apply_lamina_defaults(common_params & params);
+
+// --prompt-split: the --tensor-split that puts the layers [0, L) on the first GPU, [L, M) on the second, [M, n_layer) on the third ...
+// spec is "L[,M...]", n_dev GPUs; false (and err) if it cannot be made. The GPUs after the last boundary share the layers left evenly.
+bool common_prompt_split_tensor_split(const std::string & spec, int n_layer, int n_dev, float * out, std::string & err);
+
+// applies --prompt-split and --prompt-split-from to the tensor split, the batch and the micro-batch, with 2 or more GPUs
+void common_params_apply_prompt_split(common_params & params);
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 

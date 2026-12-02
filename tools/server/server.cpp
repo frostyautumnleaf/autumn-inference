@@ -966,6 +966,9 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
         { { "--cache-disk-dir" },                         "--conversation-spill-dir",   1 },
         { { "--cache-disk-mib" },                         "--conversation-spill-mib",   1 },
         { { "--repeat-stop-tokens" },                     "--repeat-stop-tokens",       1 },
+        { { "--prompt-split" },                           "--prompt-split",             1 },
+        { { "--prompt-split-from" },                      "--prompt-split-from",        1 },
+        { { "--prompt-tiers" },                           "--prompt-tiers",             1 },
     };
     // no equivalent needed (Lamina's engine always does it), or the launcher's own
     static const std::vector<remap_t> ignored = {
@@ -1110,6 +1113,48 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
                 }
             }
         }
+    }
+
+    // Two-stage prompts on by default for Flash-Next's engine when two or more GPUs are named (--device): the first tier runs the layers from L on
+    // while the main GPU reads the next chunk. Lamina's measured layer is 26 of 48; the same share of this model's layers (--prompt-split names
+    // another, --prompt-split 0 would be no split, which the engine does not take: leave it out with --prompt-split-from only)
+    if (arch == "qwen4exp") {
+        size_t n_gpu_args = 0;
+        bool has_split = false;
+        for (const auto & a : args) {
+            n_gpu_args += a == "--gpu";
+            has_split = has_split || a == "--prompt-split";
+        }
+        if (n_gpu_args >= 2 && !has_split) {
+            struct gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
+            gguf_context * g = gguf_init_from_file(model.c_str(), gp);
+            int64_t n_layer = 0;
+            if (g) {
+                const int64_t id = gguf_find_key(g, "qwen4exp.block_count");
+                if (id >= 0 && gguf_get_kv_type(g, id) == GGUF_TYPE_UINT32) {
+                    n_layer = gguf_get_val_u32(g, id);
+                }
+                gguf_free(g);
+            }
+            if (n_layer >= 4) {
+                const int64_t l = std::clamp<int64_t>((n_layer*26 + 24)/48, 1, n_layer - 1);
+                args.push_back("--prompt-split");
+                args.push_back(std::to_string(l));
+            }
+        }
+    }
+
+    // two-stage prompts are Flash-Next's engine's (--prompt-split, --prompt-split-from, --prompt-tiers); the other engine has none
+    if (arch != "qwen4exp") {
+        std::vector<std::string> out;
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (args[i] == "--prompt-split" || args[i] == "--prompt-split-from" || args[i] == "--prompt-tiers") {
+                ++i;
+            } else {
+                out.push_back(args[i]);
+            }
+        }
+        args = std::move(out);
     }
 
     // the CPU threads: Lamina's CPU workers (the experts the GPUs do not hold) are its pool; -t, else -tb, is their number

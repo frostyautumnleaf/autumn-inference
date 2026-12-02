@@ -2774,6 +2774,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
+        {"--prompt-split"}, "L[,M]",
+        "with 2 or more GPUs (Lamina's two-stage prompts): the layers from L on run on the second GPU, from M on on the third; while one GPU runs the later layers of a prompt's micro-batch, the other runs the earlier layers of the next (pipeline parallelism with the split where you say, in place of --tensor-split) (default: off)",
+        [](common_params & params, const std::string & value) {
+            params.prompt_split = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PROMPT_SPLIT"));
+    add_opt(common_arg(
+        {"--prompt-split-from"}, "N",
+        "with --prompt-split: a prompt of N tokens or more that would fit one micro-batch is read as two halves, so that the GPUs overlap on it too (the micro-batch is N/2 tokens); 0: off (default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.prompt_split_from = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PROMPT_SPLIT_FROM"));
+    add_opt(common_arg(
+        {"--prompt-tiers"}, "N",
+        "with --prompt-split: the GPUs after the first that compute prompt experts (Lamina's engine; here the layers run on the GPU that holds them) (default: 1)",
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.prompt_tiers = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PROMPT_TIERS"));
+    add_opt(common_arg(
         {"--moe-cache-profile"}, "FILE",
         "the experts' use per layer of earlier runs (Lamina's --expert-profile-save): read to fill the MoE cache with the experts the model routes to most, instead of starting it empty, and rewritten with what this run counted (every ten minutes and at exit); none = no profile (default: one file per model in the cache directory)",
         [](common_params & params, const std::string & value) {

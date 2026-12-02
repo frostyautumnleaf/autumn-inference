@@ -1303,6 +1303,117 @@ static void common_gguf_attn_head_sizes(const std::string & path, int64_t & n_em
     }
 }
 
+bool common_prompt_split_tensor_split(const std::string & spec, int n_layer, int n_dev, float * out, std::string & err) {
+    std::vector<int> bounds;
+    size_t pos = 0;
+    while (pos <= spec.size()) {
+        size_t e = spec.find(',', pos);
+        if (e == std::string::npos) {
+            e = spec.size();
+        }
+        const std::string item = spec.substr(pos, e - pos);
+        char * end = nullptr;
+        const long v = std::strtol(item.c_str(), &end, 10);
+        if (item.empty() || end == nullptr || *end != '\0' || v < 1 || v >= n_layer) {
+            err = "--prompt-split takes layer numbers between 1 and " + std::to_string(n_layer - 1) + ", \"L\" or \"L,M\"";
+            return false;
+        }
+        if (!bounds.empty() && v <= bounds.back()) {
+            err = "--prompt-split: the layers must be in increasing order";
+            return false;
+        }
+        bounds.push_back((int) v);
+        pos = e + 1;
+    }
+    if ((int) bounds.size() > n_dev - 1) {
+        err = "--prompt-split names " + std::to_string(bounds.size() + 1) + " stages, there are " + std::to_string(n_dev) + " GPUs";
+        return false;
+    }
+    // GPUs left after the last boundary share the rest of the layers evenly
+    const int n_left = n_dev - 1 - (int) bounds.size();
+    for (int k = 1; k <= n_left; ++k) {
+        bounds.push_back(bounds.back() + (int) std::lround((double) (n_layer - bounds.back())*k/(n_left + 1)) - (k > 1 ? (int) std::lround((double) (n_layer - bounds.back())*(k - 1)/(n_left + 1)) : 0));
+    }
+    // llama.cpp gives layer il (of n_layer + 1 with the output layer) to the first GPU whose cumulative share is above il/(n_layer + 1): a boundary
+    // half a layer below the first layer of the next GPU puts it there
+    const double act = (double) n_layer + 1.0;
+    double prev = 0.0;
+    for (int i = 0; i < n_dev; ++i) {
+        const double c = i + 1 < n_dev ? (double) bounds[i] - 0.5 : act;
+        out[i] = (float) (c - prev);
+        prev = c;
+    }
+    return true;
+}
+
+void common_params_apply_prompt_split(common_params & params) {
+    if (params.prompt_split.empty() && params.prompt_split_from <= 0) {
+        return;
+    }
+
+    int n_dev = 0;
+    if (!params.devices.empty()) {
+        for (auto * dev : params.devices) {
+            n_dev += dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
+        }
+    } else {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            n_dev += ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU;
+        }
+    }
+    if (n_dev < 2 || params.split_mode != LLAMA_SPLIT_MODE_LAYER) {
+        COM_WRN("%s", "--prompt-split needs 2 or more GPUs and --split-mode layer: ignored\n");
+        return;
+    }
+
+    if (!params.prompt_split.empty()) {
+        int64_t n_layer = 0;
+        {
+            int64_t head_k = 0, head_v = 0;
+            (void) head_k;
+            (void) head_v;
+            struct gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
+            gguf_context_ptr g(gguf_init_from_file(params.model.path.c_str(), gp));
+            if (g) {
+                const int64_t id_arch = gguf_find_key(g.get(), "general.architecture");
+                if (id_arch >= 0 && gguf_get_kv_type(g.get(), id_arch) == GGUF_TYPE_STRING) {
+                    const std::string arch = gguf_get_val_str(g.get(), id_arch);
+                    const int64_t id = gguf_find_key(g.get(), (arch + ".block_count").c_str());
+                    if (id >= 0 && gguf_get_kv_type(g.get(), id) == GGUF_TYPE_UINT32) {
+                        n_layer = gguf_get_val_u32(g.get(), id);
+                    }
+                }
+            }
+        }
+        std::string err;
+        float ts[128] = {0};
+        if (n_layer <= 0 || !common_prompt_split_tensor_split(params.prompt_split, (int) n_layer, n_dev, ts, err)) {
+            COM_WRN("%s: ignored\n", n_layer <= 0 ? "--prompt-split: the model's layers are not known" : err.c_str());
+        } else if (params.arg_is_set("-ts") || params.arg_is_set("--tensor-split")) {
+            COM_WRN("%s", "--prompt-split: --tensor-split is given, it keeps the split\n");
+        } else {
+            std::string shown;
+            for (int i = 0; i < n_dev; ++i) {
+                params.tensor_split[i] = ts[i];
+                shown += (shown.empty() ? "" : " / ") + std::to_string((int) std::lround(ts[i]));
+            }
+            COM_INF("--prompt-split %s: the %d GPUs take the layers in shares of %s\n", params.prompt_split.c_str(), n_dev, shown.c_str());
+        }
+    }
+
+    // prompts in micro-batches that the GPUs work on in turn: the logical batch holds several of them
+    params.n_batch = std::max<int32_t>(params.n_batch, 4*params.n_ubatch);
+
+    // a prompt of prompt_split_from tokens or more that would fit one micro-batch is read as two halves
+    if (params.prompt_split_from > 0 && !params.arg_is_set("-ub") && !params.arg_is_set("--ubatch-size")) {
+        const int32_t half = std::max<int32_t>(128, (params.prompt_split_from + 1)/2);
+        if (half < params.n_ubatch) {
+            params.n_ubatch = half;
+            COM_INF("--prompt-split-from %d: micro-batches of %d tokens\n", (int) params.prompt_split_from, (int) params.n_ubatch);
+        }
+    }
+}
+
 void common_params_apply_lamina_defaults(common_params & params) {
     if (!params.lamina_defaults) {
         return;
