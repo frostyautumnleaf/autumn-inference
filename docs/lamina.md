@@ -84,9 +84,10 @@ model is not downloaded yet when the choice is made: download it first, or use `
 to `--draft-vocab`, `--spec-type none` to `--drafts-per-step 0`, `--sleep-idle-seconds` to `--idle-unload-s`, `--no-mmproj-offload` to
 `--no-vision-gpu`, `--image-min/max-tokens` to `--vision-min/max-tokens`, `--log-file` to `--log`, and the ones named alike
 (`-m`, `--host`, `--port`, `--api-key`, `--mmproj`, `--temp`, `--top-p`, `--top-k`, `--min-p`, the penalties, `--lora`,
-`--lora-scaled`, `--chat-template-file`, `--offline`, `--cors-origins`, `--no-warmup`, `--repeat-stop-tokens`). `--jinja`, `-fa on` and
-`--spec-type draft-mtp` need nothing (the engine always does them), and `--no-webui` / `--no-ui` / `--props` are dropped: Lamina's web app is always served, and its `GET /props` always answers (it has no `POST /props`). Everything else, and a value without an equivalent (`-ctk q4_0`,
-`-fa off`, `--spec-type ngram-mod`), stops the start with llama.cpp's wording, `error: invalid argument: --mlock`. Lamina's engine reads the small tensors of a file (`ssm_alpha`, `ssm_beta`, ...) in F32, BF16, F16, Q8_0 and, added here, Q4_0, Q5_0, Q5_1, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS (widened on the host, bit for bit as ggml widens them), so Q4_K_M-style files whose recipe quantizes them load too (they stopped with `blk.0.ssm_alpha.weight is Q4_K, expected F32, BF16, F16 or Q8_0`). `--engine lamina` forces it (an error if it is not built); `--lamina-server PATH` names another program.
+`--lora-scaled`, `--chat-template-file`, `--offline`, `--cors-origins`, `--no-warmup`, `--repeat-stop-tokens`). Every other option of llama.cpp is dropped, with its value: either Lamina's engine has no equivalent (`--slots`, `--cache-prompt`,
+`--no-context-shift`, `-b`, `--n-predict`, `--spec-type ngram-mod`, a KV type other than f16 and q8_0, ...) or does it by itself (its web app
+and `GET /props`, `--jinja`, flash attention, the placement over the GPUs: `-ngl`, `--fit*`, `--device`, `--split-mode`, `-lm`, the logging).
+Nothing is an error: `--spec-type none` is `--drafts-per-step 0`, `draft-mtp` the engine's own. `--engine lamina` forces it (an error if it is not built); `--lamina-server PATH` names another program.
 Written without building or running it: the launcher compiles with llama-server; the engine's own build and the options' mapping have
 not been tried here.
 

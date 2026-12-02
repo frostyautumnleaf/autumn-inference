@@ -923,9 +923,8 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
         return;
     }
 
-    // The options of llama.cpp are given to Lamina's engine as the options it has for them (a table of their names; a value that has
-    // no equivalent, such as a KV cache type of 4 bits, is an error too). An option of llama.cpp that Lamina's engine does not have is
-    // an error, worded as llama.cpp words an invalid argument.
+    // The options of llama.cpp are given to Lamina's engine as the options it has for them (a table of their names). An option it has
+    // no equivalent for, or does by itself, is dropped.
     struct remap_t { std::vector<const char *> names; const char * to; int nargs; };
     static const std::vector<remap_t> remaps = {
         { { "-m", "--model" },                            "--model",                    1 },
@@ -972,12 +971,6 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
     static const std::vector<remap_t> ignored = {
         { { "--engine", "--lamina-server" }, "", 1 },
         { { "--lamina-defaults", "--no-lamina-defaults", "--jinja", "--no-webui", "--no-ui", "--webui", "--ui", "--props" }, "", 0 },
-    };
-
-    auto invalid = [](const std::string & a, const std::string & why) {
-        fprintf(stderr, "error: invalid argument: %s\n", a.c_str());
-        fprintf(stderr, "(Lamina's engine serves this model: %s; --engine llama serves it with llama.cpp's engine)\n", why.c_str());
-        exit(1);
     };
 
     std::vector<std::string> args = { exe };
@@ -1036,35 +1029,25 @@ static void server_maybe_exec_lamina(const common_params & params, char ** argv)
             continue;
         }
 
-        // the options that need more than a new name
+        // the options that need more than a new name; the values that have no equivalent are dropped with their option
         if (a == "-ctk" || a == "--cache-type-k" || a == "-ctv" || a == "--cache-type-v") {
             const auto v = value(1);
             const std::string t = v.empty() ? "" : v[0];
-            if (t != "f16" && t != "q8_0") {
-                invalid(a + " " + t, "its KV cache is f16 or q8_0 (--kv), not '" + t + "'");
-            }
-            if (!has_kv) {
+            if ((t == "f16" || t == "q8_0") && !has_kv) { // Lamina's KV cache is f16 or q8_0
                 args.push_back("--kv");
                 args.push_back(t == "q8_0" ? "q8_0" : "fp16");
                 has_kv = true;
             }
         } else if (a == "--spec-type") {
+            // a list: none is no drafts, the file's own MTP block is what the engine drafts with, the others have no equivalent
             const auto v = value(1);
-            const std::string t = v.empty() ? "" : v[0];
-            if (t == "none") {
+            if (!v.empty() && v[0] == "none") {
                 args.push_back("--drafts-per-step");
                 args.push_back("0");
-            } else if (t != "draft-mtp") { // the file's own MTP block is what the engine drafts with
-                invalid(a + " " + t, "it drafts with the model's own MTP block only (--spec-type draft-mtp or none)");
             }
-        } else if (a == "-fa" || a == "--flash-attn") {
-            const auto v = value(1);
-            if (!v.empty() && (v[0] == "off" || v[0] == "0")) {
-                invalid(a + " " + v[0], "its attention is always flash attention");
-            }
-        } else {
-            invalid(a, "it does not have this option of llama.cpp");
         }
+        // any other option has no equivalent in Lamina's engine, or the engine does it by itself (the web app, the
+        // placement over the GPUs, the logging, the flash attention): dropped, its value is skipped by the loop
     }
 
     // what the command line left to the environment or to the defaults
